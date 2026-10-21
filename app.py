@@ -1986,7 +1986,7 @@ def load_engagement(sends: List[Dict[str, Any]], force: bool = False, progress=N
                 return k, None, str(exc)
 
         rest = todo[1:]
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=10) as pool:  # Zoho allows a handful of calls at once; 429s are retried
             for n, (k, emails, e) in enumerate(pool.map(one, rest), 1):
                 if emails is not None:
                     cache[k] = (time.time(), emails)
@@ -2401,23 +2401,41 @@ with st.container(key="card-eng"):
         e1, e2, e3 = columns([1.3, 1.6, 1])
         eng_period = e1.radio("Period", ["Last 7 days", "Last 30 days"], horizontal=True, key="eng_period")
         pick_eng_apps = e2.multiselect("App", list(APPS), default=[], placeholder="All apps", key="eng_apps")
-        recheck = e3.button("↻  Check Zoho now", key="eng_recheck", **FULL_WIDTH,
-                            help="Reads the latest opens, clicks and bounces from Zoho and saves them for everyone."
-                                 " Takes a minute or so.")
+        span_days = 7 if eng_period == "Last 7 days" else ENG_DAYS
         sends = engagement_sends(logs, datetime.now(UK) - timedelta(days=ENG_DAYS))
         capped = len(sends) > ENG_MAX
         sends = sends[:ENG_MAX]
         saved, saved_status = load_saved_engagement()
         records: Dict[str, Any] = dict(saved.get("records") or {})
         eng_err: Optional[str] = None
+
+        # What a check needs to ask Zoho about: sends in the chosen period, plus any never checked before.
+        # Older sends keep their saved result (opens and clicks almost all happen in the first few days),
+        # and bounces are final, so those are never asked about again.
+        def _rk(x: Dict[str, Any]) -> str:
+            return f"{x['module']}/{x['id']}"
+
+        _saved_emails = {tuple(k.split("/", 1)): v.get("emails") or [] for k, v in records.items()
+                         if isinstance(v, dict) and "/" in k}
+        _pre = build_engagement(sends, _saved_emails)
+        _bounced = (set(_pre.groupby("Record")["Bounced"].all().loc[lambda b: b].index)  # Every email to it bounced
+                    if not _pre.empty else set())
+        _cutoff = datetime.now(UK) - timedelta(days=span_days)
+        to_check = [x for x in sends if (x["sent"] >= _cutoff or _rk(x) not in records) and _rk(x) not in _bounced]
+        n_check = len({_rk(x) for x in to_check})
+        recheck = e3.button(f"↻  Check Zoho ({n_check:,} records)", key="eng_recheck", **FULL_WIDTH,
+                            disabled=not n_check,
+                            help=f"Reads the latest opens, clicks and bounces from Zoho for emails sent in the"
+                                 f" {eng_period.lower()} (plus any not checked before), and saves them for everyone."
+                                 " Older emails keep their last result. Pick Last 30 days to refresh those too.")
         if recheck:  # Only ever asks Zoho when the button is clicked
             bar = st.empty()
 
             def _prog(frac: float, text: str) -> None:
                 bar.progress(min(frac, 1.0), text=text)
 
-            with st.spinner(f"Checking {len({(x['module'], x['id']) for x in sends}):,} records in Zoho…"):
-                fresh, eng_err = load_engagement(sends, force=True, progress=_prog)
+            with st.spinner(f"Checking {n_check:,} records in Zoho…"):
+                fresh, eng_err = load_engagement(to_check, force=True, progress=_prog)
             bar.empty()
             if fresh:
                 stamp = time.time()
@@ -2430,11 +2448,15 @@ with st.container(key="card-eng"):
                 st.session_state["eng_saved"] = new_saved
                 save_err = save_engagement(new_saved)
                 _fetch_log.clear()
-                if save_err:
-                    st.warning(f"Checked, but not saved to GitHub: {save_err}. It shows until you leave the page.")
-                else:
-                    st.success(f"Checked {len(fresh):,} records in Zoho and saved for everyone.")
+                st.session_state["eng_msg"] = (
+                    ("warning", f"Checked, but not saved to GitHub: {save_err}. It shows until you leave the page.")
+                    if save_err else ("success", f"Checked {len(fresh):,} records in Zoho and saved for everyone."))
+                if not eng_err:
+                    st.rerun()  # Redraw with the new results (and an up-to-date count on the button)
                 saved = new_saved
+        _msg = st.session_state.pop("eng_msg", None)
+        if _msg:
+            (st.warning if _msg[0] == "warning" else st.success)(_msg[1])
         key_problem = bool(eng_err and "KEY: " in eng_err)
         if eng_err:
             (st.error if key_problem else st.warning)(eng_err.replace("KEY: ", ""))

@@ -330,6 +330,51 @@ def how_sent(rec: Dict[str, Any]) -> str:
     return "Sent from Zoho" if rec.get("via") == "zoho" else "Email draft / marked sent"
 
 
+QUOTE_SURVEY = "Quote survey"
+
+
+def survey_links(logs: Dict[str, Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Every survey sent (from Prospect Engine / Lead Revival logs) and every survey completed (survey app),
+    matched up: by Zoho lead id first, then by email address. Each completed survey is credited to the app
+    whose survey email went to that lead most recently before the form came in."""
+    zoho_leads = logs.get("pe_zoho", {})
+    sends: List[Dict[str, Any]] = []
+    for log_key, app in (("pe_sent", "Prospect Engine"), ("lr_sent", "Lead Revival")):
+        for key, r in logs.get(log_key, {}).items():
+            if not isinstance(r, dict) or not r.get("survey_sent_at"):
+                continue
+            lid = str((zoho_leads.get(key) or {}).get("id") or "") if log_key == "pe_sent" else str(key)
+            sends.append({"when": parse_when(r.get("survey_sent_at")), "app": app, "lead_id": lid,
+                          "email": str(r.get("to") or "").strip().lower(), "firm": r.get("company_name") or key,
+                          "contact": r.get("contact") or "", "sector": r.get("vertical") or "",
+                          "by": r.get("survey_sent_by") or "",
+                          "kind": "First contact" if r.get("survey_kind") == "first" else "Follow-up", "completed": None})
+    done: List[Dict[str, Any]] = []
+    for key, r in logs.get("sv_resp", {}).items():
+        if not isinstance(r, dict):
+            continue
+        a = r.get("answers") or {}
+        summary = " · ".join(x for x in (f"{a['users']} users" if a.get("users") else "",
+                                         f"{a['sites']} sites" if (a.get("sites") or 1) > 1 else "",
+                                         a.get("numbers") or "") if x)
+        c = {"when": parse_when(r.get("submitted_at")), "app": r.get("app") or "",
+             "lead_id": str(r.get("lead_id") or ""), "ids": {str(r.get("lead_id") or ""), str(r.get("link_lead_id") or "")} - {""},
+             "email": str(r.get("email") or "").strip().lower(), "firm": r.get("company") or "",
+             "contact": r.get("contact") or "", "summary": summary, "send": None}
+        cands = [sd for sd in sends if sd["lead_id"] and sd["lead_id"] in c["ids"]] or \
+                [sd for sd in sends if c["email"] and sd["email"] == c["email"]]
+        before = [sd for sd in cands if sd["when"] and c["when"] and sd["when"] <= c["when"]] or cands
+        if before:
+            sd = max(before, key=lambda x: x["when"] or datetime.min.replace(tzinfo=UK))
+            c["send"] = sd
+            c["app"] = c["app"] or sd["app"]
+            for other in cands:  # Every survey email to this lead counts as answered
+                if not other["completed"] or (other["completed"]["when"] or c["when"]) < (c["when"] or other["completed"]["when"]):
+                    other["completed"] = c
+        done.append(c)
+    return sends, done
+
+
 def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
     rows: List[Dict[str, Any]] = []
     zoho_leads = logs.get("pe_zoho", {})
@@ -392,28 +437,23 @@ def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
                      "Detail": r.get("subject") or "", "By": r.get("sent_by") or "", "How": how_sent(r),
                      "Zoho": zoho_url("Leads", key)})
 
-    # Quote surveys: sent from Prospect Engine / Lead Revival (stamped on their logs), completed in the survey app
-    for log_key, app, module in (("pe_sent", "Prospect Engine", None), ("lr_sent", "Lead Revival", "Leads")):
-        for key, r in logs.get(log_key, {}).items():
-            if not isinstance(r, dict) or not r.get("survey_sent_at"):
-                continue
-            z = (zoho_leads.get(key) or {}) if log_key == "pe_sent" else {"id": key}
-            rows.append({"When": parse_when(r.get("survey_sent_at")), "App": app, "Activity": "Survey sent",
-                         "Sector": r.get("vertical") or "", "Firm": r.get("company_name") or key,
-                         "Contact": r.get("contact") or "", "Email": r.get("to") or "",
-                         "Detail": "First contact" if r.get("survey_kind") == "first" else "Follow-up",
-                         "By": r.get("survey_sent_by") or "", "How": "Sent from Zoho", "Zoho": zoho_url("Leads", z.get("id"))})
-    for key, r in logs.get("sv_resp", {}).items():
-        if not isinstance(r, dict):
-            continue
-        a = r.get("answers") or {}
-        detail = " · ".join(x for x in (f"{a['users']} users" if a.get("users") else "",
-                                        f"{a['sites']} sites" if (a.get("sites") or 1) > 1 else "",
-                                        a.get("numbers") or "") if x)
-        rows.append({"When": parse_when(r.get("submitted_at")), "App": r.get("app") or "Survey",
-                     "Activity": "Survey completed", "Sector": "", "Firm": r.get("company") or "",
-                     "Contact": r.get("contact") or "", "Email": r.get("email") or "", "Detail": detail,
-                     "By": "Customer", "How": "Quote survey", "Zoho": zoho_url("Leads", r.get("lead_id"))})
+    # Quote surveys: sent from Prospect Engine / Lead Revival, completed in the survey app. Linked together here.
+    sends, done = survey_links(logs)
+    for sd in sends:
+        c = sd.get("completed")
+        status = f"✅ Completed {c['when'].strftime('%d %b')}" if c and c.get("when") else ("✅ Completed" if c else "Awaiting reply")
+        rows.append({"When": sd["when"], "App": sd["app"], "Activity": "Survey sent", "Sector": sd["sector"],
+                     "Firm": sd["firm"], "Contact": sd["contact"], "Email": sd["email"],
+                     "Detail": f"{sd['kind']} · {status}", "By": sd["by"], "How": "Sent from Zoho",
+                     "Zoho": zoho_url("Leads", sd["lead_id"])})
+    for c in done:
+        sd = c.get("send")
+        src = f"sent {sd['when'].strftime('%d %b')} from {sd['app']}" if sd and sd.get("when") else \
+            ("came via a forwarded or direct link" if not c["app"] else f"link from {c['app']}")
+        rows.append({"When": c["when"], "App": c["app"] or QUOTE_SURVEY, "Activity": "Survey completed", "Sector": "",
+                     "Firm": c["firm"], "Contact": c["contact"], "Email": c["email"],
+                     "Detail": " · ".join(x for x in (c["summary"], src) if x), "By": "Customer", "How": "Quote survey",
+                     "Zoho": zoho_url("Leads", c["lead_id"])})
 
     cols = ["When", "App", "Activity", "Sector", "Firm", "Contact", "Email", "Detail", "By", "How", "Zoho"]
     df = pd.DataFrame(rows, columns=cols)
@@ -2316,9 +2356,12 @@ render_html('<div class="lo-totals">'
 _sv_sent = events[events["Activity"] == "Survey sent"] if not events.empty else events
 _sv_done = events[events["Activity"] == "Survey completed"] if not events.empty else events
 if len(_sv_sent) or len(_sv_done):
+    _sv_s, _ = survey_links(logs)
+    _sv_rate = (f" · {round(100 * sum(1 for x in _sv_s if x['completed']) / len(_sv_s))}% of surveys sent"
+                if _sv_s else "")
     render_html('<div class="lo-totals">'
                 + total_card("Quote survey", "Surveys sent", _sv_sent)
-                + total_card("Quote survey", "Surveys completed by customers", _sv_done)
+                + total_card("Quote survey", "Surveys completed" + _sv_rate, _sv_done)
                 + "</div>")
 
 render_html(
@@ -2695,14 +2738,49 @@ with st.container(key="card-week"):
         with st.expander("📋  Copy as text for an email", expanded=False):
             st.code(weekly_text(ws), language=None)
 
+# ---------------- Quote survey tracker: each survey sent, matched to the answers that came back ----------------
+_sv_sends, _sv_done_list = survey_links(logs)
+if _sv_sends or _sv_done_list:
+    with st.container(key="card-surveys"):
+        n_done = sum(1 for x in _sv_sends if x["completed"])
+        section_header("04", "Quote surveys",
+                       f"{len(_sv_sends)} sent · {n_done} completed · {len(_sv_done_list)} forms received in total."
+                       " Each survey email is matched to the answers that came back (by Zoho lead, then email).")
+        trk = []
+        for sd in _sv_sends:
+            c = sd["completed"]
+            trk.append({"Sent": sd["when"], "From": sd["app"], "Type": sd["kind"], "Firm": sd["firm"],
+                        "Contact": sd["contact"], "Email": sd["email"],
+                        "Status": "✅ Completed" if c else "⏳ Awaiting",
+                        "Completed": c["when"] if c else None, "Answers": c["summary"] if c else "",
+                        "Zoho": zoho_url("Leads", sd["lead_id"] or (c or {}).get("lead_id"))})
+        for c in _sv_done_list:  # Forms that came in without a matching survey email (forwarded / direct link)
+            if not c["send"]:
+                trk.append({"Sent": None, "From": c["app"] or "Direct link", "Type": "-", "Firm": c["firm"],
+                            "Contact": c["contact"], "Email": c["email"], "Status": "✅ Completed (no email found)",
+                            "Completed": c["when"], "Answers": c["summary"], "Zoho": zoho_url("Leads", c["lead_id"])})
+        tdf = pd.DataFrame(trk)
+        t1, t2 = st.columns([1, 2])
+        sv_pick = t1.selectbox("Show", ["All", "⏳ Awaiting", "✅ Completed"], key="sv_track_pick")
+        if sv_pick != "All":
+            tdf = tdf[tdf["Status"].str.startswith(sv_pick)]
+        _fmt = lambda d: "" if d is None or pd.isna(d) else d.strftime("%d %b %H:%M")  # noqa: E731
+        tdf = tdf.sort_values("Sent", ascending=False, na_position="first", key=lambda col: col.map(
+            lambda d: d.timestamp() if d is not None and not pd.isna(d) else 9e12))
+        tdf["Sent"] = tdf["Sent"].map(_fmt)
+        tdf["Completed"] = tdf["Completed"].map(_fmt)
+        _table(tdf, column_config={"Zoho": st.column_config.LinkColumn("Zoho", display_text="Open ↗", width=70),
+                                   "Status": st.column_config.TextColumn("Status", width=150)})
+
 # ---------------- Table ----------------
+
 with st.container(key="card-table"):
-    section_header("04", "All activity", "Newest first. Filter, search, then open any record in Zoho.")
+    section_header("05", "All activity", "Newest first. Filter, search, then open any record in Zoho.")
     f1, f2, f3, f4 = st.columns([1, 1.3, 1.3, 1.4])
     with f1:
         period = st.selectbox("Period", ["Today", "Last 7 days", "Last 30 days", "This month", "All time"], index=4)
     with f2:
-        pick_apps = st.multiselect("App", list(APPS), default=[], placeholder="All apps")
+        pick_apps = st.multiselect("App", list(APPS) + [QUOTE_SURVEY], default=[], placeholder="All apps")
     with f3:
         acts = sorted(events["Activity"].unique())
         pick_acts = st.multiselect("Activity", acts, default=[], placeholder="All activity")
@@ -2733,7 +2811,8 @@ with st.container(key="card-table"):
         lambda d: "" if not d else d.strftime("Today %H:%M") if d.date() == today
         else d.strftime("%a %d %b %H:%M") if d.year == today.year else d.strftime("%d %b %Y"))
     show["App"] = show["App"].map({"Prospect Engine": "🔵 Prospect Engine", "Lead Revival": "🟠 Lead Revival",
-                                   "Customer Growth": "🟢 Customer Growth", "MY PA": "🟡 MY PA"})
+                                   "Customer Growth": "🟢 Customer Growth", "MY PA": "🟡 MY PA",
+                                   QUOTE_SURVEY: "🟣 Quote survey"}).fillna(show["App"])
     table_kwargs = dict(
         hide_index=True, height=min(38 + 35 * max(len(show), 1), 620),
         column_order=["When", "App", "Activity", "Firm", "Contact", "Email", "Detail", "By", "How", "Zoho"],

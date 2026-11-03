@@ -237,6 +237,10 @@ def source_list() -> List[Dict[str, str]]:
          "path": _secret("GITHUB_CG_CAMPAIGN_PATH", "cg_campaign_log.json")},
         {"key": "mp_sent", "app": "MY PA", "label": "MY PA trial emails", "repo": mp, "tok": mp_t,
          "path": _secret("GITHUB_MYPA_LOG_PATH", "mypa_sent_log.json")},
+        {"key": "sv_resp", "app": "Survey", "label": "Quote surveys completed",
+         "repo": _secret("SV_GITHUB_REPO", default_repo),
+         "tok": "SV_GITHUB_TOKEN" if _secret("SV_GITHUB_TOKEN") else default_tok,
+         "path": _secret("GITHUB_SURVEY_PATH", "survey_responses.json")},
     ]
 
 
@@ -387,6 +391,29 @@ def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
                      "Firm": r.get("company_name") or key, "Contact": r.get("contact") or "", "Email": r.get("to") or "",
                      "Detail": r.get("subject") or "", "By": r.get("sent_by") or "", "How": how_sent(r),
                      "Zoho": zoho_url("Leads", key)})
+
+    # Quote surveys: sent from Prospect Engine / Lead Revival (stamped on their logs), completed in the survey app
+    for log_key, app, module in (("pe_sent", "Prospect Engine", None), ("lr_sent", "Lead Revival", "Leads")):
+        for key, r in logs.get(log_key, {}).items():
+            if not isinstance(r, dict) or not r.get("survey_sent_at"):
+                continue
+            z = (zoho_leads.get(key) or {}) if log_key == "pe_sent" else {"id": key}
+            rows.append({"When": parse_when(r.get("survey_sent_at")), "App": app, "Activity": "Survey sent",
+                         "Sector": r.get("vertical") or "", "Firm": r.get("company_name") or key,
+                         "Contact": r.get("contact") or "", "Email": r.get("to") or "",
+                         "Detail": "First contact" if r.get("survey_kind") == "first" else "Follow-up",
+                         "By": r.get("survey_sent_by") or "", "How": "Sent from Zoho", "Zoho": zoho_url("Leads", z.get("id"))})
+    for key, r in logs.get("sv_resp", {}).items():
+        if not isinstance(r, dict):
+            continue
+        a = r.get("answers") or {}
+        detail = " · ".join(x for x in (f"{a['users']} users" if a.get("users") else "",
+                                        f"{a['sites']} sites" if (a.get("sites") or 1) > 1 else "",
+                                        a.get("numbers") or "") if x)
+        rows.append({"When": parse_when(r.get("submitted_at")), "App": r.get("app") or "Survey",
+                     "Activity": "Survey completed", "Sector": "", "Firm": r.get("company") or "",
+                     "Contact": r.get("contact") or "", "Email": r.get("email") or "", "Detail": detail,
+                     "By": "Customer", "How": "Quote survey", "Zoho": zoho_url("Leads", r.get("lead_id"))})
 
     cols = ["When", "App", "Activity", "Sector", "Firm", "Contact", "Email", "Detail", "By", "How", "Zoho"]
     df = pd.DataFrame(rows, columns=cols)
@@ -2204,7 +2231,7 @@ with st.sidebar:
         apps_b = sorted({s["app"] for s in blocked})
         st.caption("⚠️ The token can't see the repo for " + " and ".join(apps_b) + ". Either add that app's repo with "
                    + ", ".join({"Prospect Engine": "PE_GITHUB_REPO", "Lead Revival": "LR_GITHUB_REPO",
-                                "Customer Growth": "CG_GITHUB_REPO"}[a] for a in apps_b)
+                                "Customer Growth": "CG_GITHUB_REPO", "MY PA": "MP_GITHUB_REPO", "Survey": "SV_GITHUB_REPO"}.get(a, "GITHUB_REPO") for a in apps_b)
                    + " (and its token with the matching _GITHUB_TOKEN), or give this token access to that repo.")
     errors = [s for s in sources if status[s["key"]] not in ("ok", "missing", "no_access")]
     if errors:
@@ -2286,6 +2313,13 @@ render_html('<div class="lo-totals">'
             + total_card("All apps", "Emails sent", _all_em)
             + total_card("All apps", "New leads added to Zoho", _all_new)
             + "</div>")
+_sv_sent = events[events["Activity"] == "Survey sent"] if not events.empty else events
+_sv_done = events[events["Activity"] == "Survey completed"] if not events.empty else events
+if len(_sv_sent) or len(_sv_done):
+    render_html('<div class="lo-totals">'
+                + total_card("Quote survey", "Surveys sent", _sv_sent)
+                + total_card("Quote survey", "Surveys completed by customers", _sv_done)
+                + "</div>")
 
 render_html(
     '<div class="lo-kpis">'

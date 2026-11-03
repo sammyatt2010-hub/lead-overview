@@ -504,6 +504,36 @@ def week_stats(ev: pd.DataFrame, end: date, eng: Optional[pd.DataFrame] = None) 
         "active_days": sum(1 for x in days if sum(daily[x].values())),
         "eng": _week_eng(eng, start, end),
         "eng_detail": _week_eng_detail(eng, start, end),
+        "survey": _week_survey(ev, d, start, end, prev_start, days),
+    }
+
+
+def _week_survey(ev: pd.DataFrame, d: pd.DataFrame, start: date, end: date, prev_start: date,
+                 days: List[date]) -> Optional[Dict[str, Any]]:
+    """Quote survey numbers for the week: sent, completed, completion rate, per day and per app."""
+    s_all = ev[ev["Activity"] == "Survey sent"]
+    c_all = ev[ev["Activity"] == "Survey completed"]
+    if s_all.empty and c_all.empty:
+        return None
+    cur = d[(d["Day"] >= start) & (d["Day"] <= end)]
+    prev = d[(d["Day"] >= prev_start) & (d["Day"] < start)]
+    s_cur, c_cur = cur[cur["Activity"] == "Survey sent"], cur[cur["Activity"] == "Survey completed"]
+    s_prev, c_prev = prev[prev["Activity"] == "Survey sent"], prev[prev["Activity"] == "Survey completed"]
+    answered = int(s_all["Detail"].str.contains("Completed", regex=False).sum())
+    answered_cur = int(s_cur["Detail"].str.contains("Completed", regex=False).sum())
+    apps = [a for a in ("Prospect Engine", "Lead Revival", QUOTE_SURVEY)
+            if (s_all["App"] == a).any() or (c_all["App"] == a).any()]
+    return {
+        "sent": len(s_cur), "sent_prev": len(s_prev), "sent_all": len(s_all),
+        "done": len(c_cur), "done_prev": len(c_prev), "done_all": len(c_all),
+        "answered_all": answered, "awaiting_all": len(s_all) - answered,
+        "rate_all": answered / len(s_all) if len(s_all) else None,
+        "rate_cur": answered_cur / len(s_cur) if len(s_cur) else None,
+        "followups": int(s_cur["Detail"].str.startswith("Follow-up").sum()),
+        "daily": {day: {"Sent": int((s_cur["Day"] == day).sum()), "Completed": int((c_cur["Day"] == day).sum())}
+                  for day in days},
+        "by_app": [(a, int((s_cur["App"] == a).sum()), int((c_cur["App"] == a).sum()),
+                    int((s_all["App"] == a).sum()), int((c_all["App"] == a).sum())) for a in apps],
     }
 
 
@@ -571,6 +601,14 @@ def weekly_text(ws: Dict[str, Any]) -> str:
         lines += ["", "Top sectors pitched: " + ", ".join(f"{k} ({v})" for k, v in ws["sectors"])]
     if ws["campaigns"]:
         lines.append("Customer campaigns sent: " + ", ".join(f"{k} ({v})" for k, v in ws["campaigns"]))
+    sv = ws.get("survey")
+    if sv:
+        lines += ["", "Quote surveys:"]
+        lines.append(f"- {sv['sent']:,} survey emails sent this week ({_change(sv['sent'], sv['sent_prev'])})")
+        lines.append(f"- {sv['done']:,} surveys completed by customers this week ({_change(sv['done'], sv['done_prev'])})")
+        if sv["rate_all"] is not None:
+            lines.append(f"- {round(sv['rate_all'] * 100)}% of all surveys sent have been completed"
+                         f" ({sv['answered_all']:,} of {sv['sent_all']:,}); {sv['awaiting_all']:,} awaiting a reply")
     lines += ["", f"All time: {ws['emails_all']:,} emails sent and {ws['leads_all']:,} new leads added to Zoho."]
     return "\n".join(lines)
 
@@ -1522,7 +1560,7 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         font("", 6.8, FAINT)
         text(L, H - 11, f"Generated from Lead Overview on {datetime.now(UK).strftime('%d %b %Y, %H:%M')}."
                         " Totals and rates only; no individual companies are named.")
-        text(W - L - 20, H - 11, f"Page {page} of {2 if ws.get('eng_detail') else 1}", 20, 5, "R")
+        text(W - L - 20, H - 11, f"Page {page} of {1 + bool(ws.get('eng_detail')) + bool(ws.get('survey'))}", 20, 5, "R")
 
     apps_order = list(APPS)
 
@@ -1688,6 +1726,9 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         bullets.append(f"{ws['trials']:,} businesses offered a free 1-week MY PA Connect trial.")
     if ws.get("eng"):
         bullets.append(eng_sentence(ws["eng"]))
+    if ws.get("survey") and (ws["survey"]["sent"] or ws["survey"]["done"]):
+        bullets.append(f"{ws['survey']['sent']:,} quote surveys sent and {ws['survey']['done']:,} completed by customers"
+                       " (details on the Quote surveys page).")
     if not bullets:
         bullets.append("A quiet week: no emails went out.")
     ch = H - 18 - y
@@ -1854,6 +1895,111 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
                                   " them. Only emails sent with Send via Zoho are tracked. Figures come from the last"
                                   " Zoho check on the dashboard."), align="L")
         footer(2)
+
+    # ================= LAST PAGE: quote surveys =================
+    sv = ws.get("survey")
+    if sv:
+        SENT_C, DONE_C = ACC2, GOOD
+        page_bg()
+        logo(L, 13, 9)
+        font("B", 6.8, ACC2, 0.9)
+        text(L + 12, 12.4, "QUOTE SURVEYS · SENT FROM THE APPS, ANSWERED BY CUSTOMERS")
+        font("X", 15, TEXT, -0.2)
+        text(L + 12, 17.6, "Quote surveys")
+        font("", 8, MUTED)
+        text(L, 27, f"Survey emails sent and forms completed, {_rng(ws).replace(' - ', ' – ')}. Completion is matched per lead.")
+        pdf.set_draw_color(*BORDER)
+        pdf.line(L, 34, W - L, 34)
+        y = 39
+        rate = "–" if sv["rate_all"] is None else f"{round(sv['rate_all'] * 100)}%"
+        tiles = [
+            (f"{sv['sent']:,}", "Surveys sent this week", change_txt(sv["sent"], sv["sent_prev"]), SENT_C),
+            (f"{sv['done']:,}", "Completed this week", change_txt(sv["done"], sv["done_prev"]), DONE_C),
+            (rate, f"Completion rate · all time ({sv['answered_all']:,} of {sv['sent_all']:,})", ("", None), None),
+            (f"{sv['awaiting_all']:,}", "Awaiting a reply · all time", ("Worth a follow-up call", None), None),
+        ]
+        tw4 = (CW - 3 * 4) / 4
+        for i, (big, lab, (chg, good), col) in enumerate(tiles):
+            x = L + i * (tw4 + 4)
+            box(x, y, tw4, 27, SURF, r=3.2, stroke=BORDER)
+            if col:
+                box(x, y, tw4, 1.6, col, r=0.8, corners=("TOP_LEFT", "TOP_RIGHT"))
+            font("X", 19, TEXT, -0.4)
+            text(x + 5, y + 4.5, big)
+            font("", 7, MUTED)
+            pdf.set_xy(x + 5, y + 13.4)
+            pdf.multi_cell(tw4 - 9, 3.4, T(lab), align="L")
+            if chg:
+                chip(x + 5, y + 21, chg, good)
+        y += 33
+
+        # Card: sent vs completed per day (paired bars, rounded tops)
+        card(y, 84)
+        y0 = section("01", "Surveys per day", "Sent and completed, by day, this week.", y + 6)
+        lx = L + CW - 6
+        for name, col in (("Completed", DONE_C), ("Sent", SENT_C)):
+            font("", 7.2, TEXT)
+            lx -= tw(name)
+            text(lx, y + 7, name)
+            box(lx - 4, y + 8.3, 2.6, 2.6, col, r=0.7)
+            lx -= 9
+        ddays = list(sv["daily"])
+        dtop = max([max(v.values()) for v in sv["daily"].values()] + [1])
+        dstep = max(1, int(round(dtop / 4 + 0.49)))
+        dmax = dstep * 4
+        ch_x, ch_w, ch_top, ch_h = L + 16, CW - 24, y0 + 4, 46
+        base = ch_top + ch_h
+        for k in range(5):
+            yy = base - ch_h * k / 4
+            pdf.set_draw_color(*(BORDER2 if k == 0 else (30, 40, 62)))
+            pdf.set_line_width(0.3 if k == 0 else 0.2)
+            pdf.line(ch_x, yy, ch_x + ch_w, yy)
+            font("", 6.6, MUTED)
+            text(ch_x - 10, yy - 2.5, f"{dstep * k:,}", 8, 5, "R")
+        slot = ch_w / max(len(ddays), 1)
+        bw = min(7.0, slot * 0.28)
+        for i, dd in enumerate(ddays):
+            cx = ch_x + slot * (i + 0.5)
+            for j, (name, col) in enumerate((("Sent", SENT_C), ("Completed", DONE_C))):
+                v = sv["daily"][dd][name]
+                if v:
+                    hh = ch_h * v / dmax
+                    bx = cx - bw - 0.6 if j == 0 else cx + 0.6
+                    box(bx, base - hh, bw, hh, col, r=min(1.3, hh / 2), corners=("TOP_LEFT", "TOP_RIGHT"))
+                    font("B", 6.4, TEXT)
+                    text(bx - 2, base - hh - 4.6, f"{v}", bw + 4, 4, "C")
+            font("", 7, MUTED)
+            text(ch_x + slot * i, base + 2, dd.strftime("%a %d"), slot, 4, "C")
+        y += 90
+
+        # Card: by app
+        rows_ = sv["by_app"] or [("No surveys yet", 0, 0, 0, 0)]
+        ch2 = 22 + 8 * len(rows_)
+        card(y, ch2)
+        y1 = section("02", "By app", "Which app sent the survey, and the answers that came back.", y + 6)
+        cols_x = [L + 7, L + 82, L + 112, L + 142, L + 168]
+        font("B", 6.4, MUTED, 0.5)
+        for cx_, lab in zip(cols_x, ["APP", "SENT · WEEK", "DONE · WEEK", "SENT · ALL", "DONE · ALL"]):
+            text(cx_, y1, lab)
+        ry = y1 + 6
+        for a, sw, dw, sa, da in rows_:
+            pdf.set_draw_color(*BORDER)
+            pdf.line(L + 6, ry - 1.2, W - L - 6, ry - 1.2)
+            col = _rgb(APPS[a]) if a in APPS else (144, 133, 233)
+            box(cols_x[0], ry + 1.2, 2.4, 2.4, col, r=0.6)
+            font("B", 8.2, TEXT)
+            text(cols_x[0] + 4.5, ry, a)
+            font("", 8.2, TEXT)
+            for cx_, v in zip(cols_x[1:], (sw, dw, sa, da)):
+                text(cx_, ry, f"{v:,}")
+            ry += 8
+        y += ch2 + 6
+        font("", 7, FAINT)
+        pdf.set_xy(L, y)
+        pdf.multi_cell(CW, 3.8, T("A survey counts as completed when the customer submits the form. Each form is matched to the"
+                                  " survey email that went to that lead (by Zoho lead, then email address). Forms that came"
+                                  " via a forwarded or direct link show as Quote survey."), align="L")
+        footer(2 + bool(ed))
 
     out = pdf.output()
     return bytes(out) if not isinstance(out, str) else out.encode("latin-1", "replace")
@@ -2264,6 +2410,10 @@ with st.sidebar:
             badge = '<span class="st off">Can\'t see repo</span>'
         else:
             badge = f'<span class="st off">{esc(stt)}</span>'
+        if s["key"] == "sv_resp":  # Surveys sent live inside the Prospect Engine / Lead Revival logs
+            _n_sent = len(survey_links(logs)[0])
+            rows_html.append(f'<div class="pe-status"><span>Quote surveys sent</span>'
+                             f'<span class="st {"ok" if _n_sent else "idle"}">{_n_sent:,} sent</span></div>')
         rows_html.append(f'<div class="pe-status"><span>{esc(s["label"])}</span>{badge}</div>')
     render_html("".join(rows_html))
     blocked = [s for s in sources if status[s["key"]] == "no_access"]
@@ -2746,6 +2896,48 @@ if _sv_sends or _sv_done_list:
         section_header("04", "Quote surveys",
                        f"{len(_sv_sends)} sent · {n_done} completed · {len(_sv_done_list)} forms received in total."
                        " Each survey email is matched to the answers that came back (by Zoho lead, then email).")
+        _ev_sv = events[events["Activity"].isin(["Survey sent", "Survey completed"]) & events["When"].notna()].copy()
+        _rate = f"{round(100 * n_done / len(_sv_sends))}%" if _sv_sends else "–"
+        _today_s = int(((_ev_sv["Activity"] == "Survey sent") & _ev_sv["When"].apply(lambda d: on_day(d, today))).sum())
+        _today_c = int(((_ev_sv["Activity"] == "Survey completed") & _ev_sv["When"].apply(lambda d: on_day(d, today))).sum())
+        render_html(
+            '<div class="lo-week">'
+            f'<div class="c"><div class="v">{len(_sv_sends):,}</div><div class="l">Surveys sent</div><div class="d flat">{_today_s:,} today</div></div>'
+            f'<div class="c"><div class="v">{len(_sv_done_list):,}</div><div class="l">Completed by customers</div><div class="d flat">{_today_c:,} today</div></div>'
+            f'<div class="c"><div class="v">{_rate}</div><div class="l">Completion rate</div><div class="d flat">{n_done:,} of {len(_sv_sends):,} answered</div></div>'
+            f'<div class="c"><div class="v">{len(_sv_sends) - n_done:,}</div><div class="l">Awaiting a reply</div><div class="d flat">Worth a follow-up call</div></div>'
+            "</div>")
+        _start14 = today - timedelta(days=13)
+        _ev_sv["Day"] = _ev_sv["When"].apply(lambda d: d.date())
+        _ev_sv = _ev_sv[_ev_sv["Day"] >= _start14]
+        _ev_sv["Type"] = _ev_sv["Activity"].map({"Survey sent": "Sent", "Survey completed": "Completed"})
+        _grid = pd.MultiIndex.from_product([[_start14 + timedelta(days=i) for i in range(14)], ["Sent", "Completed"]],
+                                           names=["Day", "Type"])
+        _sd = _ev_sv.groupby(["Day", "Type"]).size().reindex(_grid, fill_value=0).reset_index(name="Surveys")
+        _sd["Label"] = pd.to_datetime(_sd["Day"]).dt.strftime("%a %d %b")
+        _chart = (
+            alt.Chart(_sd)
+            .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+            .encode(
+                x=alt.X("Label:N", sort=list(_sd.drop_duplicates("Label")["Label"]), title=None,
+                        axis=alt.Axis(labelAngle=0, labelColor="#8C98B0", labelFontSize=11, domainColor="#2A3550", ticks=False,
+                                      labelExpr="split(datum.label, ' ')[0] + ' ' + split(datum.label, ' ')[1]")),
+                xOffset=alt.XOffset("Type:N", sort=["Sent", "Completed"]),
+                y=alt.Y("Surveys:Q", title=None,
+                        axis=alt.Axis(labelColor="#8C98B0", gridColor="#1F2A40", domain=False, ticks=False, tickMinStep=1)),
+                color=alt.Color("Type:N", sort=["Sent", "Completed"],
+                                scale=alt.Scale(domain=["Sent", "Completed"], range=["#38D6F5", "#34D399"]),
+                                legend=alt.Legend(orient="top", title=None, labelColor="#E7EAF3", symbolType="square")),
+                tooltip=[alt.Tooltip("Label:N", title="Day"), alt.Tooltip("Type:N"), alt.Tooltip("Surveys:Q")],
+            )
+            .properties(height=200, background="transparent")
+            .configure_view(strokeWidth=0)
+            .configure(font="Inter")
+        )
+        try:
+            st.altair_chart(_chart, width="stretch")
+        except Exception:
+            st.altair_chart(_chart, use_container_width=True)
         trk = []
         for sd in _sv_sends:
             c = sd["completed"]

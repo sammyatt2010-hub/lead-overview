@@ -41,6 +41,7 @@ CAMPAIGN_NAMES = {
     "m07": "Business Wi-Fi and networks", "m08": "Mobile apps and flexible working",
     "m09": "Microsoft 365, IT support and cyber security", "m10": "Live wallboards and dashboards",
     "m11": "CCTV and site infrastructure", "m12": "Combined services and annual review",
+    "x01": "Christmas opening hours", "x01r": "Christmas hours reminder",
 }
 
 st.set_page_config(page_title=APP_NAME, page_icon="📊", layout="wide")
@@ -229,6 +230,8 @@ def source_list() -> List[Dict[str, str]]:
          "path": _secret("GITHUB_LOG_PATH", "sent_log.json")},
         {"key": "pe_zoho", "app": "Prospect Engine", "label": "Prospects added to Zoho", "repo": pe, "tok": pe_t,
          "path": _secret("GITHUB_ZOHO_LEADS_PATH", "zoho_leads.json")},
+        {"key": "lr_cctv", "app": "Lead Revival", "label": "CCTV security notices", "repo": lr, "tok": lr_t,
+         "path": _secret("GITHUB_CRM_CCTV_LOG_PATH", "crm_cctv_sent_log.json")},
         {"key": "lr_sent", "app": "Lead Revival", "label": "Lead Revival emails", "repo": lr, "tok": lr_t,
          "path": _secret("GITHUB_CRM_LOG_PATH", "crm_sent_log.json")},
         {"key": "cg_sent", "app": "Customer Growth", "label": "Upsell emails", "repo": cg, "tok": cg_t,
@@ -237,10 +240,16 @@ def source_list() -> List[Dict[str, str]]:
          "path": _secret("GITHUB_CG_CAMPAIGN_PATH", "cg_campaign_log.json")},
         {"key": "mp_sent", "app": "MY PA", "label": "MY PA trial emails", "repo": mp, "tok": mp_t,
          "path": _secret("GITHUB_MYPA_LOG_PATH", "mypa_sent_log.json")},
+        {"key": "mp_xmas", "app": "MY PA", "label": "MY PA Christmas offers", "repo": mp, "tok": mp_t,
+         "path": _secret("GITHUB_MYPA_XMAS_LOG_PATH", "mypa_xmas_sent_log.json")},
         {"key": "sv_resp", "app": "Survey", "label": "Quote surveys completed",
          "repo": _secret("SV_GITHUB_REPO", default_repo),
          "tok": "SV_GITHUB_TOKEN" if _secret("SV_GITHUB_TOKEN") else default_tok,
          "path": _secret("GITHUB_SURVEY_PATH", "survey_responses.json")},
+        {"key": "xm_resp", "app": "Customer Growth", "label": "Christmas hours replies", "repo": cg, "tok": cg_t,
+         "path": _secret("GITHUB_XMAS_PATH", "xmas_responses.json")},
+        {"key": "xm_setup", "app": "Customer Growth", "label": "Christmas hours set up", "repo": cg, "tok": cg_t,
+         "path": _secret("GITHUB_CG_XMAS_SETUP_PATH", "cg_xmas_setup.json")},
     ]
 
 
@@ -398,13 +407,14 @@ def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
                      "Detail": r.get("subject") or r.get("vertical") or "", "By": r.get("sent_by") or "",
                      "How": how_sent(r), "Zoho": link})
 
-    # Lead Revival: keyed by the Zoho lead id
-    for key, r in logs.get("lr_sent", {}).items():
+    # Lead Revival: keyed by the Zoho lead id (pitches, plus the 📹 CCTV security notice campaign)
+    for key, r in [(k_, dict(r_, _cctv=src_ == "lr_cctv") if isinstance(r_, dict) else r_)
+                   for src_ in ("lr_sent", "lr_cctv") for k_, r_ in logs.get(src_, {}).items()]:
         if not isinstance(r, dict) or not is_email(r):
             continue
         rows.append({"When": parse_when(r.get("sent_at")), "App": "Lead Revival", "Activity": "Emailed", "Sector": r.get("vertical") or "",
                      "Firm": r.get("company_name") or key, "Contact": r.get("contact") or "", "Email": r.get("to") or "",
-                     "Detail": r.get("subject") or "", "By": r.get("sent_by") or "", "How": how_sent(r),
+                     "Detail": ("📹 CCTV notice · " if r.get("_cctv") else "") + (r.get("subject") or ""), "By": r.get("sent_by") or "", "How": how_sent(r),
                      "Zoho": zoho_url("Leads", key)})
 
     # Customer Growth: upsell emails, keyed by the Zoho account id
@@ -425,16 +435,38 @@ def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
         name = CAMPAIGN_NAMES.get(cid, cid)
         rows.append({"When": parse_when(r.get("sent_at")), "App": "Customer Growth", "Activity": "Campaign email", "Sector": "",
                      "Firm": r.get("account") or "", "Contact": r.get("contact") or "", "Email": r.get("to") or "",
-                     "Detail": f"Campaign {cid[1:]}: {name}", "By": r.get("sent_by") or "", "How": "Sent from Zoho",
+                     "Detail": f"Campaign {cid[1:]}: {name}" if cid.startswith("m") else f"🎄 {name}", "By": r.get("sent_by") or "", "How": "Sent from Zoho",
                      "Zoho": zoho_url("Accounts", r.get("account_id"))})
 
-    # MY PA: free 1-week trial emails, keyed by the Zoho lead id
-    for key, r in logs.get("mp_sent", {}).items():
+    # Christmas opening hours: customers' replies (survey app) and the engineers' "set up" ticks (Customer Growth)
+    for key, r in logs.get("xm_resp", {}).items():
+        if not isinstance(r, dict):
+            continue
+        rows.append({"When": parse_when(r.get("submitted_at")), "App": "Customer Growth", "Activity": "Christmas hours replied",
+                     "Sector": "", "Firm": r.get("company") or "", "Contact": r.get("contact") or "",
+                     "Email": r.get("email") or "", "Detail": "🎄 " + (r.get("summary") or "")
+                     + (f" · ticket #{r['ticket_number']}" if r.get("ticket_number") else ""),
+                     "By": "Customer", "How": "Christmas form", "Zoho": zoho_url("Accounts", r.get("account_id"))})
+    replies = logs.get("xm_resp", {})
+    for aid, r in logs.get("xm_setup", {}).items():
+        if not isinstance(r, dict) or not r.get("done"):
+            continue
+        rep_ = replies.get(aid) or {}
+        rows.append({"When": parse_when(r.get("at")), "App": "Customer Growth", "Activity": "Christmas hours set up",
+                     "Sector": "", "Firm": rep_.get("company") or "", "Contact": rep_.get("contact") or "",
+                     "Email": rep_.get("email") or "", "Detail": "🎄 Set up on the phone system", "By": r.get("by") or "",
+                     "How": "Customer Growth", "Zoho": zoho_url("Accounts", aid)})
+
+    # MY PA: free 1-week trial and Christmas 3-month offer emails, keyed by the Zoho lead id
+    for key, r in [kr for src_ in ("mp_sent", "mp_xmas") for kr in
+                   [(k_, dict(r_, _xmas=src_ == "mp_xmas") if isinstance(r_, dict) else r_)
+                    for k_, r_ in logs.get(src_, {}).items()]]:
         if not isinstance(r, dict) or not is_email(r):
             continue
         rows.append({"When": parse_when(r.get("sent_at")), "App": "MY PA", "Activity": "Trial offered", "Sector": r.get("vertical") or "",
                      "Firm": r.get("company_name") or key, "Contact": r.get("contact") or "", "Email": r.get("to") or "",
-                     "Detail": r.get("subject") or "", "By": r.get("sent_by") or "", "How": how_sent(r),
+                     "Detail": ("🎄 Christmas offer · " if r.get("_xmas") else "") + (r.get("subject") or ""),
+                     "By": r.get("sent_by") or "", "How": how_sent(r),
                      "Zoho": zoho_url("Leads", key)})
 
     # Quote surveys: sent from Prospect Engine / Lead Revival, completed in the survey app. Linked together here.
@@ -497,6 +529,10 @@ def week_stats(ev: pd.DataFrame, end: date, eng: Optional[pd.DataFrame] = None) 
         "leads_all": int((ev["Activity"] == "Added to Zoho").sum()),
         "via_zoho": int((em_cur["How"] == "Sent from Zoho").sum()),
         "trials": int((em_cur["Activity"] == "Trial offered").sum()),
+        "cctv_notices": int(((em_cur["App"] == "Lead Revival")
+                             & em_cur["Detail"].astype(str).str.startswith("📹")).sum()),
+        "xmas_offers": int(((em_cur["Activity"] == "Trial offered")
+                            & em_cur["Detail"].astype(str).str.startswith("🎄")).sum()),
         "per_app": per_app, "daily": daily, "busiest": busiest,
         "busiest_n": sum(daily[busiest].values()) if busiest else 0,
         "sectors": [(k, int(v)) for k, v in sectors.items()],
@@ -505,7 +541,27 @@ def week_stats(ev: pd.DataFrame, end: date, eng: Optional[pd.DataFrame] = None) 
         "eng": _week_eng(eng, start, end),
         "eng_detail": _week_eng_detail(eng, start, end),
         "survey": _week_survey(ev, d, start, end, prev_start, days),
+        "xmas": _week_xmas(ev, cur),
     }
+
+
+def _week_xmas(ev: pd.DataFrame, cur: pd.DataFrame) -> Optional[Dict[str, int]]:
+    """Christmas opening hours: emails sent, replies and set-ups, this week and all time."""
+    def n(df: pd.DataFrame, act: str, detail: Optional[str] = None) -> int:
+        m = df["Activity"] == act
+        if detail:
+            m &= df["Detail"] == detail
+        return int(m.sum())
+    sent_all = n(ev, "Campaign email", "🎄 Christmas opening hours")
+    rep_all = n(ev, "Christmas hours replied")
+    if not (sent_all or rep_all):
+        return None
+    return {"sent": n(cur, "Campaign email", "🎄 Christmas opening hours"), "sent_all": sent_all,
+            "replied": n(cur, "Christmas hours replied"), "replied_all": rep_all,
+            "setup": n(cur, "Christmas hours set up"), "setup_all": n(ev, "Christmas hours set up"),
+            "todo": max(0, rep_all - int(((ev["Activity"] == "Christmas hours replied")
+                                          & ev["Detail"].str.contains("Open as normal", regex=False)).sum())
+                        - n(ev, "Christmas hours set up"))}
 
 
 def _week_survey(ev: pd.DataFrame, d: pd.DataFrame, start: date, end: date, prev_start: date,
@@ -601,6 +657,13 @@ def weekly_text(ws: Dict[str, Any]) -> str:
         lines += ["", "Top sectors pitched: " + ", ".join(f"{k} ({v})" for k, v in ws["sectors"])]
     if ws["campaigns"]:
         lines.append("Customer campaigns sent: " + ", ".join(f"{k} ({v})" for k, v in ws["campaigns"]))
+    xm = ws.get("xmas")
+    if xm:
+        lines += ["", "Christmas opening hours:",
+                  f"- {xm['sent']:,} Christmas emails sent this week ({xm['sent_all']:,} in total)",
+                  f"- {xm['replied']:,} customers replied this week ({xm['replied_all']:,} in total)",
+                  f"- {xm['setup']:,} set up on the phone system this week ({xm['setup_all']:,} in total);"
+                  f" {xm['todo']:,} still to set up"]
     sv = ws.get("survey")
     if sv:
         lines += ["", "Quote surveys:"]
@@ -1722,10 +1785,20 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         bullets.append("Top sectors pitched: " + ", ".join(f"{k} ({v})" for k, v in ws["sectors"]) + ".")
     if ws["campaigns"]:
         bullets.append("Customer campaigns sent: " + ", ".join(f"{k} ({v})" for k, v in ws["campaigns"]) + ".")
+    if ws.get("cctv_notices"):
+        bullets.append(f"{ws['cctv_notices']:,} businesses sent the CCTV security notice (Hikvision vulnerability).")
     if ws["trials"]:
-        bullets.append(f"{ws['trials']:,} businesses offered a free 1-week MY PA Connect trial.")
+        _xo = ws.get("xmas_offers", 0)
+        if ws["trials"] - _xo:
+            bullets.append(f"{ws['trials'] - _xo:,} businesses offered a free 1-week MY PA Connect trial.")
+        if _xo:
+            bullets.append(f"{_xo:,} businesses sent the MY PA Christmas offer (3-month trial at a discounted rate).")
     if ws.get("eng"):
         bullets.append(eng_sentence(ws["eng"]))
+    if ws.get("xmas"):
+        xm = ws["xmas"]
+        bullets.append(f"Christmas hours: {xm['sent']:,} emails sent, {xm['replied']:,} replies and {xm['setup']:,} set up"
+                       f" this week; {xm['todo']:,} still to set up.")
     if ws.get("survey") and (ws["survey"]["sent"] or ws["survey"]["done"]):
         bullets.append(f"{ws['survey']['sent']:,} quote surveys sent and {ws['survey']['done']:,} completed by customers"
                        " (details on the Quote surveys page).")
@@ -2151,10 +2224,10 @@ def engagement_sends(logs: Dict[str, Dict[str, Any]], since: datetime) -> List[D
             z = zl.get(cn) or {}
             if z.get("status") != "customer":
                 add("Prospect Engine", "Leads", z.get("id"), r, r.get("company_name") or cn)
-    for key, r in logs.get("lr_sent", {}).items():
+    for key, r in [kr for src_ in ("lr_sent", "lr_cctv") for kr in logs.get(src_, {}).items()]:
         if isinstance(r, dict) and r.get("via") == "zoho":
             add("Lead Revival", "Leads", key, r, r.get("company_name") or key)
-    for key, r in logs.get("mp_sent", {}).items():
+    for key, r in [kr for src_ in ("mp_sent", "mp_xmas") for kr in logs.get(src_, {}).items()]:
         if isinstance(r, dict) and r.get("via") == "zoho":
             add("MY PA", "Leads", key, r, r.get("company_name") or key)
     for key, r in logs.get("cg_sent", {}).items():
@@ -2410,6 +2483,11 @@ with st.sidebar:
             badge = '<span class="st off">Can\'t see repo</span>'
         else:
             badge = f'<span class="st off">{esc(stt)}</span>'
+        if s["key"] == "xm_resp":  # Christmas emails live in Customer Growth's campaign log
+            _n_x = sum(1 for k, r in logs.get("cg_camp", {}).items()
+                       if isinstance(r, dict) and str(r.get("campaign") or k.split("|")[0]) == "x01")
+            rows_html.append(f'<div class="pe-status"><span>Christmas hours emails</span>'
+                             f'<span class="st {"ok" if _n_x else "idle"}">{_n_x:,} sent</span></div>')
         if s["key"] == "sv_resp":  # Surveys sent live inside the Prospect Engine / Lead Revival logs
             _n_sent = len(survey_links(logs)[0])
             rows_html.append(f'<div class="pe-status"><span>Quote surveys sent</span>'
@@ -2430,6 +2508,21 @@ with st.sidebar:
         st.caption("'Nothing yet': the repo is fine but that app hasn't saved that file there yet. Check the app has"
                    " GITHUB_TOKEN and GITHUB_REPO in its own Secrets, and that it's the same repo shown here.")
     st.caption(f"Updated {now.strftime('%H:%M')}. Refreshes every 5 minutes.")
+    with st.expander("🔧 Check data sources"):
+        st.caption("Exactly what this app reads for each log. Newest = the latest send time in that file.")
+        _diag = []
+        for s_ in sources:
+            _recs = logs.get(s_["key"]) or {}
+            _times = [parse_when((r or {}).get("sent_at") or (r or {}).get("at") or (r or {}).get("submitted_at"))
+                      for r in _recs.values() if isinstance(r, dict)]
+            _times = [t_ for t_ in _times if t_]
+            _diag.append({"Log": s_["label"], "Status": status[s_["key"]], "Records": len(_recs),
+                          "Newest": max(_times).strftime("%d %b %H:%M") if _times else "",
+                          "Repo": s_["repo"] or "(not set)", "File": s_["path"]})
+        st.dataframe(pd.DataFrame(_diag), hide_index=True, **FULL_WIDTH)
+        _n_ev = 0 if events.empty else len(events)
+        _n_today = 0 if events.empty else int(events["When"].apply(lambda d: on_day(d, today)).sum())
+        st.caption(f"Activity rows built: {_n_ev:,} · today: {_n_today:,} · version: campaigns (🎄 MY PA, 📹 CCTV)")
     if st.button("↻ Refresh now", **FULL_WIDTH):
         _fetch_log.clear()
         st.session_state.pop("eng_saved", None)
@@ -2514,14 +2607,28 @@ if len(_sv_sent) or len(_sv_done):
                 + total_card("Quote survey", "Surveys completed" + _sv_rate, _sv_done)
                 + "</div>")
 
+_xm_sent = (events[(events["Activity"] == "Campaign email") & events["Detail"].eq("🎄 Christmas opening hours")]
+            if not events.empty else events)
+_xm_rep = events[events["Activity"] == "Christmas hours replied"] if not events.empty else events
+if len(_xm_sent) or len(_xm_rep):
+    _accts_sent = {str(r.get("account_id")) for k, r in logs.get("cg_camp", {}).items()
+                   if isinstance(r, dict) and str(r.get("campaign") or k.split("|")[0]) == "x01"}
+    _accts_rep = {str(r.get("account_id") or k) for k, r in logs.get("xm_resp", {}).items() if isinstance(r, dict)}
+    _n_setup = sum(1 for r in logs.get("xm_setup", {}).values() if isinstance(r, dict) and r.get("done"))
+    _xm_rate = f" · {round(100 * len(_accts_rep & _accts_sent) / len(_accts_sent))}% replied" if _accts_sent else ""
+    render_html('<div class="lo-totals">'
+                + total_card("🎄 Christmas hours", "Emails sent", _xm_sent)
+                + total_card("🎄 Christmas hours", f"Replies{_xm_rate} · {_n_setup} set up", _xm_rep)
+                + "</div>")
+
 render_html(
     '<div class="lo-kpis">'
     + kpi("Prospect Engine", "New prospects added to Zoho", pe_added_today, pe_added_total,
           "New leads only. Firms already in Zoho aren't counted.")
     + kpi("Prospect Engine", "New prospects emailed", pe_em_today, pe_em_total, "Pitch emails to new firms")
-    + kpi("Lead Revival", "Lead revivals emailed", lr_today, lr_total, "Old Zoho leads re-contacted")
+    + kpi("Lead Revival", "Lead revivals emailed", lr_today, lr_total, "Old Zoho leads re-contacted, incl. 📹 CCTV notices")
     + kpi("Customer Growth", "Customer growth emails", cg_today, cg_total, f"{cg_up:,} upsell · {cg_camp:,} campaign")
-    + kpi("MY PA", "Free trials offered", mp_today, mp_total, "MY PA Connect free 1-week trial emails")
+    + kpi("MY PA", "Trials offered", mp_today, mp_total, "Free 1-week trial and 🎄 Christmas offer emails")
     + "</div>"
 )
 

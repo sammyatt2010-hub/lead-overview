@@ -236,6 +236,8 @@ def source_list() -> List[Dict[str, str]]:
          "path": _secret("GITHUB_CRM_BB_LOG_PATH", "crm_bb_offer_sent_log.json")},
         {"key": "lr_combo", "app": "Lead Revival", "label": "CCTV + broadband emails", "repo": lr, "tok": lr_t,
          "path": _secret("GITHUB_CRM_COMBO_LOG_PATH", "crm_cctv_bb_sent_log.json")},
+        {"key": "lr_nursery", "app": "Lead Revival", "label": "Nursery CCTV emails", "repo": lr, "tok": lr_t,
+         "path": _secret("GITHUB_CRM_NURSERY_LOG_PATH", "crm_nursery_cctv_sent_log.json")},
         {"key": "lr_sent", "app": "Lead Revival", "label": "Lead Revival emails", "repo": lr, "tok": lr_t,
          "path": _secret("GITHUB_CRM_LOG_PATH", "crm_sent_log.json")},
         {"key": "cg_sent", "app": "Customer Growth", "label": "Upsell emails", "repo": cg, "tok": cg_t,
@@ -413,7 +415,7 @@ def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
 
     # Lead Revival: keyed by the Zoho lead id (pitches, plus the 📹 CCTV security notice campaign)
     _lr_mark = {"lr_sent": "", "lr_cctv": "📹 CCTV notice · ", "lr_bb": "🌐 Broadband offer · ",
-                "lr_combo": "🛡 CCTV + broadband · "}
+                "lr_combo": "🛡 CCTV + broadband · ", "lr_nursery": "🧸 Nursery CCTV · "}
     for key, r in [(k_, dict(r_, _mark=_lr_mark[src_]) if isinstance(r_, dict) else r_)
                    for src_ in _lr_mark for k_, r_ in logs.get(src_, {}).items()]:
         if not isinstance(r, dict) or not is_email(r):
@@ -539,6 +541,8 @@ def week_stats(ev: pd.DataFrame, end: date, eng: Optional[pd.DataFrame] = None) 
                              & em_cur["Detail"].astype(str).str.startswith("📹")).sum()),
         "bb_offers": int(((em_cur["App"] == "Lead Revival")
                           & em_cur["Detail"].astype(str).str.startswith("🌐")).sum()),
+        "nursery_sends": int(((em_cur["App"] == "Lead Revival")
+                              & em_cur["Detail"].astype(str).str.startswith("🧸")).sum()),
         "combo_sends": int(((em_cur["App"] == "Lead Revival")
                             & em_cur["Detail"].astype(str).str.startswith("🛡")).sum()),
         "xmas_offers": int(((em_cur["Activity"] == "Trial offered")
@@ -1799,6 +1803,8 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         bullets.append(f"{ws['cctv_notices']:,} businesses sent the CCTV security notice (Hikvision vulnerability).")
     if ws.get("bb_offers"):
         bullets.append(f"{ws['bb_offers']:,} businesses sent the second broadband offer (25% off + free router).")
+    if ws.get("nursery_sends"):
+        bullets.append(f"{ws['nursery_sends']:,} nurseries sent the nursery CCTV offer.")
     if ws.get("combo_sends"):
         bullets.append(f"{ws['combo_sends']:,} businesses sent the combined CCTV notice and broadband offer.")
     if ws["trials"]:
@@ -2238,7 +2244,7 @@ def engagement_sends(logs: Dict[str, Dict[str, Any]], since: datetime) -> List[D
             z = zl.get(cn) or {}
             if z.get("status") != "customer":
                 add("Prospect Engine", "Leads", z.get("id"), r, r.get("company_name") or cn)
-    for key, r in [kr for src_ in ("lr_sent", "lr_cctv", "lr_bb", "lr_combo") for kr in logs.get(src_, {}).items()]:
+    for key, r in [kr for src_ in ("lr_sent", "lr_cctv", "lr_bb", "lr_combo", "lr_nursery") for kr in logs.get(src_, {}).items()]:
         if isinstance(r, dict) and r.get("via") == "zoho":
             add("Lead Revival", "Leads", key, r, r.get("company_name") or key)
     for key, r in [kr for src_ in ("mp_sent", "mp_xmas") for kr in logs.get(src_, {}).items()]:
@@ -2536,7 +2542,7 @@ with st.sidebar:
         st.dataframe(pd.DataFrame(_diag), hide_index=True, **FULL_WIDTH)
         _n_ev = 0 if events.empty else len(events)
         _n_today = 0 if events.empty else int(events["When"].apply(lambda d: on_day(d, today)).sum())
-        st.caption(f"Activity rows built: {_n_ev:,} · today: {_n_today:,} · version: campaigns (🎄 MY PA, 📹 CCTV, 🌐 broadband, 🛡 combined)")
+        st.caption(f"Activity rows built: {_n_ev:,} · today: {_n_today:,} · version: campaigns (🎄 MY PA, 📹 CCTV, 🌐 broadband, 🛡 combined, 🧸 nursery)")
     if st.button("↻ Refresh now", **FULL_WIDTH):
         _fetch_log.clear()
         st.session_state.pop("eng_saved", None)

@@ -416,6 +416,8 @@ def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
     # Lead Revival: keyed by the Zoho lead id (pitches, plus the 📹 CCTV security notice campaign)
     _lr_mark = {"lr_sent": "", "lr_cctv": "📹 CCTV notice · ", "lr_bb": "🌐 Broadband offer · ",
                 "lr_combo": "🛡 CCTV + broadband · ", "lr_nursery": "🧸 Nursery CCTV · "}
+    for _k, _m in (logs.get("_lr_custom_marks") or {}).items():  # Campaigns made on Lead Revival's News radar
+        _lr_mark[_k] = _m
     for key, r in [(k_, dict(r_, _mark=_lr_mark[src_]) if isinstance(r_, dict) else r_)
                    for src_ in _lr_mark for k_, r_ in logs.get(src_, {}).items()]:
         if not isinstance(r, dict) or not is_email(r):
@@ -2244,7 +2246,8 @@ def engagement_sends(logs: Dict[str, Dict[str, Any]], since: datetime) -> List[D
             z = zl.get(cn) or {}
             if z.get("status") != "customer":
                 add("Prospect Engine", "Leads", z.get("id"), r, r.get("company_name") or cn)
-    for key, r in [kr for src_ in ("lr_sent", "lr_cctv", "lr_bb", "lr_combo", "lr_nursery") for kr in logs.get(src_, {}).items()]:
+    for key, r in [kr for src_ in ("lr_sent", "lr_cctv", "lr_bb", "lr_combo", "lr_nursery", *(logs.get("_lr_custom_marks") or {}))
+                   for kr in logs.get(src_, {}).items()]:
         if isinstance(r, dict) and r.get("via") == "zoho":
             add("Lead Revival", "Leads", key, r, r.get("company_name") or key)
     for key, r in [kr for src_ in ("mp_sent", "mp_xmas") for kr in logs.get(src_, {}).items()]:
@@ -2465,6 +2468,20 @@ status: Dict[str, str] = {}
 with st.spinner("Reading the apps' logs…"):
     for s in sources:
         logs[s["key"]], status[s["key"]] = fetch_log(s["repo"], s["path"], branch, s["tok"])
+    # Lead Revival's News radar campaigns: each has its own log, listed in crm_custom_campaigns.json
+    _lr_src = next(s for s in sources if s["key"] == "lr_sent")
+    _custom, _custom_status = fetch_log(_lr_src["repo"], _secret("GITHUB_CRM_CUSTOM_CAMPAIGNS_PATH",
+                                                                 "crm_custom_campaigns.json"), branch, _lr_src["tok"])
+    logs["_lr_custom_marks"] = {}
+    custom_diag = []
+    for _cid, _c in (_custom or {}).items():
+        if not isinstance(_c, dict) or (_c.get("status") or "draft") == "draft":
+            continue
+        _key = f"lrx_{_cid}"
+        logs[_key], status[_key] = fetch_log(_lr_src["repo"], f"crm_campaign_{_cid}_sent_log.json", branch, _lr_src["tok"])
+        logs["_lr_custom_marks"][_key] = f"{_c.get('emoji') or '✨'} {_c.get('name') or 'News campaign'} · "
+        custom_diag.append({"Log": f"{_c.get('emoji') or '✨'} {_c.get('name')} (news)", "Status": status[_key],
+                            "Records": len(logs[_key]), "File": f"crm_campaign_{_cid}_sent_log.json"})
 events = build_events(logs)
 
 now = datetime.now(UK)
@@ -2539,10 +2556,11 @@ with st.sidebar:
             _diag.append({"Log": s_["label"], "Status": status[s_["key"]], "Records": len(_recs),
                           "Newest": max(_times).strftime("%d %b %H:%M") if _times else "",
                           "Repo": s_["repo"] or "(not set)", "File": s_["path"]})
+        _diag += [dict(d_, Newest="", Repo=_lr_src["repo"] or "(not set)") for d_ in custom_diag]
         st.dataframe(pd.DataFrame(_diag), hide_index=True, **FULL_WIDTH)
         _n_ev = 0 if events.empty else len(events)
         _n_today = 0 if events.empty else int(events["When"].apply(lambda d: on_day(d, today)).sum())
-        st.caption(f"Activity rows built: {_n_ev:,} · today: {_n_today:,} · version: campaigns (🎄 MY PA, 📹 CCTV, 🌐 broadband, 🛡 combined, 🧸 nursery)")
+        st.caption(f"Activity rows built: {_n_ev:,} · today: {_n_today:,} · version: campaigns (🎄 MY PA, 📹 CCTV, 🌐 broadband, 🛡 combined, 🧸 nursery, 📰 news)")
     if st.button("↻ Refresh now", **FULL_WIDTH):
         _fetch_log.clear()
         st.session_state.pop("eng_saved", None)

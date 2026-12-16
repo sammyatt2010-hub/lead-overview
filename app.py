@@ -213,6 +213,17 @@ if not check_password():
 # ==========================================
 # Reading the apps' logs from GitHub (read only)
 # ==========================================
+
+# Lead Revival's Call Scope × CRM campaigns: (key, CRM name, mark). Add a line here for each new CRM campaign.
+CALLSCOPE_CRMS = [
+    ("dragon2000", "Dragon 2000", "🐉"), ("street", "Street", "🏡"), ("alto", "Alto", "🏠"), ("reapit", "Reapit", "🏠"),
+    ("apex27", "Apex27", "🏠"), ("dezrez", "Dezrez", "🏠"), ("expertagent", "Expert Agent", "🏠"),
+    ("karbon", "Karbon", "📊"), ("taxdome", "TaxDome", "📊"), ("engager", "Engager", "📊"), ("pixie", "Pixie", "📊"),
+    ("brightmanager", "BrightManager", "📊"), ("nomi", "Nomi", "📊"),
+    ("clio", "Clio", "⚖️"), ("lawmatics", "Lawmatics", "⚖️"), ("mycase", "MyCase", "⚖️"), ("hubspot", "HubSpot", "⚖️"),
+    ("zoho", "Zoho CRM", "⚖️"),
+]
+
 def source_list() -> List[Dict[str, str]]:
     """Where each app keeps its log. Same secret names as the apps, so overrides carry across."""
     default_repo, default_tok = _secret("GITHUB_REPO"), "GITHUB_TOKEN"
@@ -236,6 +247,11 @@ def source_list() -> List[Dict[str, str]]:
          "path": _secret("GITHUB_CRM_BB_LOG_PATH", "crm_bb_offer_sent_log.json")},
         {"key": "lr_combo", "app": "Lead Revival", "label": "CCTV + broadband emails", "repo": lr, "tok": lr_t,
          "path": _secret("GITHUB_CRM_COMBO_LOG_PATH", "crm_cctv_bb_sent_log.json")},
+        *[{"key": f"lr_crm_{k}", "app": "Lead Revival", "label": f"Call Scope × {n}", "repo": lr, "tok": lr_t,
+           "path": _secret(f"GITHUB_CRM_CALLSCOPE_{k.upper()}_LOG_PATH", f"crm_callscope_{k}_sent_log.json")}
+          for k, n, _e in CALLSCOPE_CRMS],
+        {"key": "lr_it", "app": "Lead Revival", "label": "IT support pitches", "repo": lr, "tok": lr_t,
+         "path": _secret("GITHUB_CRM_IT_LOG_PATH", "crm_it_support_sent_log.json")},
         {"key": "lr_nursery", "app": "Lead Revival", "label": "Nursery CCTV emails", "repo": lr, "tok": lr_t,
          "path": _secret("GITHUB_CRM_NURSERY_LOG_PATH", "crm_nursery_cctv_sent_log.json")},
         {"key": "lr_sent", "app": "Lead Revival", "label": "Lead Revival emails", "repo": lr, "tok": lr_t,
@@ -415,7 +431,8 @@ def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
 
     # Lead Revival: keyed by the Zoho lead id (pitches, plus the 📹 CCTV security notice campaign)
     _lr_mark = {"lr_sent": "", "lr_cctv": "📹 CCTV notice · ", "lr_bb": "🌐 Broadband offer · ",
-                "lr_combo": "🛡 CCTV + broadband · ", "lr_nursery": "🧸 Nursery CCTV · "}
+                "lr_combo": "🛡 CCTV + broadband · ", "lr_nursery": "🧸 Nursery CCTV · ", "lr_it": "💻 IT support · ",
+                **{f"lr_crm_{k}": f"{e} Call Scope × {n} · " for k, n, e in CALLSCOPE_CRMS}}
     for _k, _m in (logs.get("_lr_custom_marks") or {}).items():  # Campaigns made on Lead Revival's News radar
         _lr_mark[_k] = _m
     for key, r in [(k_, dict(r_, _mark=_lr_mark[src_]) if isinstance(r_, dict) else r_)
@@ -2246,7 +2263,8 @@ def engagement_sends(logs: Dict[str, Dict[str, Any]], since: datetime) -> List[D
             z = zl.get(cn) or {}
             if z.get("status") != "customer":
                 add("Prospect Engine", "Leads", z.get("id"), r, r.get("company_name") or cn)
-    for key, r in [kr for src_ in ("lr_sent", "lr_cctv", "lr_bb", "lr_combo", "lr_nursery", *(logs.get("_lr_custom_marks") or {}))
+    for key, r in [kr for src_ in ("lr_sent", "lr_cctv", "lr_bb", "lr_combo", "lr_nursery", "lr_it", *[f"lr_crm_{k}" for k, _n, _e in CALLSCOPE_CRMS],
+                                *(logs.get("_lr_custom_marks") or {}))
                    for kr in logs.get(src_, {}).items()]:
         if isinstance(r, dict) and r.get("via") == "zoho":
             add("Lead Revival", "Leads", key, r, r.get("company_name") or key)

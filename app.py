@@ -2385,6 +2385,19 @@ def save_engagement(data: Dict[str, Any]) -> Optional[str]:
             404: "GitHub can't see that repo with this token (404)."}.get(resp.status_code, f"GitHub error {resp.status_code}.")
 
 
+OUR_SEND_DOMAINS = ("sycomms.co.uk", "syplus.co.uk", "southwalestelecoms.co.uk", "callscope.co.uk",
+                    "novalinkhardware.co.uk", "mypaglobal")
+
+
+def is_reply(e: Dict[str, Any]) -> bool:
+    """An email the lead sent us: Zoho marks it received AND it isn't from one of our own addresses.
+    (Zoho sometimes marks our own campaign emails as received, so the From address is the real test.)"""
+    frm = str(((e.get("from") or {}) if isinstance(e.get("from"), dict) else {}).get("email") or "").lower()
+    if any(d in frm for d in OUR_SEND_DOMAINS):
+        return False
+    return e.get("sent") is False and bool(frm)
+
+
 def _norm(t: Any) -> str:
     return " ".join(str(t or "").lower().split())
 
@@ -2392,7 +2405,7 @@ def _norm(t: Any) -> str:
 def match_email(send: Dict[str, Any], emails: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """The Zoho email that is this send: same recipient, then same subject, then nearest in time (within 3 days)."""
     to = send["to"]
-    emails = [e for e in emails if e.get("sent") is not False]  # Replies synced from the inbox aren't the send
+    emails = [e for e in emails if not is_reply(e)]  # Replies synced from the inbox aren't the send
     pool = [e for e in emails if any(str((x or {}).get("email", "")).lower() == to for x in (e.get("to") or []))] if to else []
     if not pool and send["module"] != "Accounts":
         pool = emails
@@ -2974,7 +2987,7 @@ def cleanup_items(sends: List[Dict[str, Any]], records: Dict[str, Any], eng_df: 
             continue
         s = latest[rk]
         for e in v.get("emails") or []:
-            if e.get("sent") is not False or not e.get("message_id"):
+            if not is_reply(e) or not e.get("message_id"):
                 continue
             when = parse_when(e.get("time"))
             if when and when < first_sent[rk] - timedelta(hours=1):

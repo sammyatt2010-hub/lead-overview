@@ -3331,11 +3331,16 @@ if zoho_configured() and "eng_df" in globals():
             items.sort(key=lambda i: (order.get(i["kind"], 9), -(i["when"].timestamp() if i["when"] else 0)))
             show_ooo = st.toggle("Show out-of-office replies", value=False, key="clean_ooo")
             view_i = [i for i in items if show_ooo or i["kind"] != "Out of office"]
+        if items and not view_i:
+            st.info("Only out-of-office replies are left, and there's nothing to do for those. Switch on **Show"
+                    " out-of-office replies** to see or dismiss them.")
+        elif items:
             cdf = pd.DataFrame([{
                 "Fix": i["kind"] in ("Opt-out", "New email", "Bounced") and bool(i["new_email"] or i["kind"] != "New email"),
                 "Type": f"{KIND_ICON.get(i['kind'], '')} {i['kind']}", "When": _when(i["when"]), "Firm": i["firm"],
                 "Email": i["email"], "New email": i["new_email"], "Action": DEFAULT_ACTION.get(i["kind"], "Dismiss"),
-                "Detail": i["detail"], "App": i["app"], "Zoho": i["zoho"], "key": i["key"]} for i in view_i])
+                "Detail": i["detail"], "App": i["app"], "Zoho": i["zoho"], "key": i["key"]} for i in view_i],
+                columns=["Fix", "Type", "When", "Firm", "Email", "New email", "Action", "Detail", "App", "Zoho", "key"])
             ed = st.data_editor(
                 cdf, hide_index=True, num_rows="fixed", key=f"clean_ed_{len(store.get('handled') or {})}",
                 height=min(38 + 35 * len(cdf), 460),

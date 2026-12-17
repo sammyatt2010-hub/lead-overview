@@ -2776,7 +2776,7 @@ def _when(d: Any) -> str:
 # ==========================================
 TAG_BOUNCED = "Email Bounced"
 TAG_NO_EMAIL = "Do Not Email"
-TAG_DNC = "Not Interested - Do Not Contact"  # Contains "not interested", so every app already leaves it out
+TAG_DNC = "Not Interested - DNC"  # Zoho tags max 25 characters. Contains "not interested", so every app leaves it out
 CLEAN_ACTIONS = ["Dismiss", "Update email", "Do not email", "Do not contact"]
 OUR_DOMAINS = ("sycomms.co.uk", "syplus.co.uk", "southwalestelecoms.co.uk", "callscope.co.uk", "novalinkhardware.co.uk",
                "mypaglobal", "zoho", "microsoft.com", "outlook.com", "office365", "mimecast", "messagelabs")
@@ -2913,7 +2913,10 @@ def apply_clean(module: str, rid: str, action: str, old_email: str, new_email: s
     elif action in ("Do not email", "Do not contact"):
         tag = TAG_DNC if action == "Do not contact" else (TAG_BOUNCED if why.startswith("Bounced") else TAG_NO_EMAIL)
         zoho_api("PUT", f"/{module}", body={"data": [{"id": rid, "Email_Opt_Out": True}]})
-        zoho_api("POST", f"/{module}/{rid}/actions/add_tags", body={"tags": [{"name": tag}], "over_write": False})
+        try:
+            zoho_api("POST", f"/{module}/{rid}/actions/add_tags", body={"tags": [{"name": tag}], "over_write": False})
+        except ZohoError as exc:
+            raise ZohoError(f"opted out of email, but the '{tag}' tag wasn't added ({exc})")
         title, text = (f"{action} ({old_email})",
                        f"Marked '{action}' by {who} via Lead Overview on {stamp}: opted out of email and tagged '{tag}'."
                        f"\nWhy: {why}")

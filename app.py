@@ -12,6 +12,7 @@ import hmac
 import html as html_lib
 import inspect
 import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -61,7 +62,7 @@ html,body,[class*="css"],.stApp,button,input,textarea,select{font-family:'Inter'
 [data-testid="stSidebar"]{background:linear-gradient(180deg,#0D1322 0%,#0A0E1A 100%);border-right:1px solid var(--border)}
 [data-testid="stWidgetLabel"] p{font-size:.76rem!important;font-weight:600!important;color:var(--muted)!important;text-transform:uppercase;letter-spacing:.06em}
 [data-testid="stCaptionContainer"]{color:var(--muted)!important}
-.st-key-card-chart,.st-key-card-eng,.st-key-card-table,.st-key-card-week,.st-key-card-login,.st-key-card-empty{background:linear-gradient(180deg,rgba(22,31,51,.85) 0%,rgba(17,24,39,.85) 100%);border:1px solid var(--border)!important;border-radius:var(--radius);padding:22px 22px 18px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset,0 20px 40px -24px rgba(0,0,0,.6);margin-bottom:18px}
+.st-key-card-chart,.st-key-card-eng,.st-key-card-clean,.st-key-card-table,.st-key-card-week,.st-key-card-login,.st-key-card-empty{background:linear-gradient(180deg,rgba(22,31,51,.85) 0%,rgba(17,24,39,.85) 100%);border:1px solid var(--border)!important;border-radius:var(--radius);padding:22px 22px 18px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset,0 20px 40px -24px rgba(0,0,0,.6);margin-bottom:18px}
 [data-baseweb="input"],[data-baseweb="select"]>div,[data-baseweb="textarea"]{background:var(--surface)!important;border:1px solid var(--border-strong)!important;border-radius:10px!important}
 [data-baseweb="input"]:focus-within,[data-baseweb="select"]>div:focus-within{border-color:var(--accent)!important;box-shadow:0 0 0 3px var(--accent-soft)!important}
 [data-baseweb="input"]>div,[data-baseweb="base-input"]{background:transparent!important}
@@ -2120,8 +2121,9 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
 # ==========================================
 # Engagement: opens, clicks and bounces from Zoho's own email tracking (read only)
 # ==========================================
-ZOHO_SCOPE = ("ZohoCRM.modules.leads.READ,ZohoCRM.modules.contacts.READ,ZohoCRM.modules.accounts.READ,"
-              "ZohoCRM.modules.emails.READ")
+# Read email tracking, plus update the leads/contacts you approve on the Clean-up page (email, opt-out, tags, notes)
+ZOHO_SCOPE = ("ZohoCRM.modules.leads.ALL,ZohoCRM.modules.contacts.ALL,ZohoCRM.modules.accounts.READ,"
+              "ZohoCRM.modules.emails.READ,ZohoCRM.modules.notes.CREATE")
 ENG_DAYS = 30    # sends from the last 30 days are checked
 ENG_MAX = 1500   # newest sends checked per refresh, to go easy on Zoho's daily API allowance
 OPEN_COL, CLICK_COL = "#9085e9", "#d55181"  # validated pair on the dark surface; not used for any app
@@ -2348,7 +2350,11 @@ def _slim(e: Dict[str, Any]) -> Dict[str, Any]:
     return {"subject": e.get("subject") or "", "time": e.get("time") or e.get("sent_time") or "",
             "to": [{"email": str(x.get("email") or "")} for x in (e.get("to") or []) if isinstance(x, dict)],
             "from": {"email": str(((e.get("from") or {}) if isinstance(e.get("from"), dict) else {}).get("email") or "")},
-            "status": [x for x in (e.get("status") or []) if isinstance(x, dict)]}
+            "status": [x for x in (e.get("status") or []) if isinstance(x, dict)],
+            # For the Clean-up page: whether it was received (a reply) and how to open it
+            "sent": e.get("sent") is not False, "message_id": str(e.get("message_id") or ""),
+            "owner": str(((e.get("owner") or {}) if isinstance(e.get("owner"), dict) else {}).get("id") or ""),
+            "summary": str(e.get("summary") or "")[:400]}
 
 
 def save_engagement(data: Dict[str, Any]) -> Optional[str]:
@@ -2386,6 +2392,7 @@ def _norm(t: Any) -> str:
 def match_email(send: Dict[str, Any], emails: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """The Zoho email that is this send: same recipient, then same subject, then nearest in time (within 3 days)."""
     to = send["to"]
+    emails = [e for e in emails if e.get("sent") is not False]  # Replies synced from the inbox aren't the send
     pool = [e for e in emails if any(str((x or {}).get("email", "")).lower() == to for x in (e.get("to") or []))] if to else []
     if not pool and send["module"] != "Accounts":
         pool = emails
@@ -2750,11 +2757,245 @@ def _when(d: Any) -> str:
     return d.strftime("Today %H:%M") if d.date() == today else d.strftime("%a %d %b %H:%M")
 
 
+
+# ==========================================
+# Clean-up: bounces and replies (out of office, new email address, opt-outs), fixed in Zoho once approved
+# ==========================================
+TAG_BOUNCED = "Email Bounced"
+TAG_NO_EMAIL = "Do Not Email"
+TAG_DNC = "Not Interested - Do Not Contact"  # Contains "not interested", so every app already leaves it out
+CLEAN_ACTIONS = ["Dismiss", "Update email", "Do not email", "Do not contact"]
+OUR_DOMAINS = ("sycomms.co.uk", "syplus.co.uk", "southwalestelecoms.co.uk", "callscope.co.uk", "novalinkhardware.co.uk",
+               "mypaglobal", "zoho", "microsoft.com", "outlook.com", "office365", "mimecast", "messagelabs")
+_OOO = ("automatic reply", "auto reply", "autoreply", "auto-reply", "out of office", "out of the office", "annual leave",
+        "away from the office", "currently away", "i am away", "i'm away", "on holiday", "on leave", "limited access to",
+        "return on", "returning on", "back in the office", "back on", "maternity leave", "paternity leave")
+_MOVED = ("no longer with", "no longer work", "no longer at", "has left", "have left", "left the company",
+          "left the business", "left the practice", "left the firm", "is no longer", "no longer monitored",
+          "not monitored", "email address has changed", "new email address", "changed my email", "my new email",
+          "has retired", "have retired", "moved on", "now retired", "please update your records", "please redirect")
+_OPTOUT = ("unsubscribe", "remove me", "remove us", "remove my", "remove our", "take me off", "take us off",
+           "do not contact", "don't contact", "dont contact", "do not email", "don't email", "dont email",
+           "stop emailing", "stop sending", "no thanks", "no thank you", "not interested", "opt out", "opt-out",
+           "please remove", "delete my", "delete our", "spam", "gdpr")
+_QUOTE_MARKERS = (r"^\s*from:\s", r"^\s*-+\s*original message", r"^\s*on .{3,120} wrote:", r"^\s*_{6,}",
+                  r"^\s*sent from my", r"^\s*>")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def html_to_text(raw: str) -> str:
+    t = re.sub(r"(?is)<(script|style|head).*?</\1>", " ", str(raw or ""))
+    t = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>|</li>", "\n", t)
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = html_lib.unescape(t).replace("\xa0", " ")
+    return "\n".join(" ".join(line.split()) for line in t.splitlines())
+
+
+def strip_quoted(text: str) -> str:
+    """Just the new part of a reply: everything before the quoted original email."""
+    out = []
+    for line in text.splitlines():
+        if any(re.search(p, line, re.I) for p in _QUOTE_MARKERS):
+            break
+        out.append(line)
+    t = "\n".join(out).strip()
+    # Our own P.S. ("just reply 'no thanks'") must never count as an opt-out
+    return re.sub(r"(?is)p\.s\. if this isn.t relevant.*", "", t).strip()
+
+
+def classify_reply(subject: str, text: str, lead_email: str) -> Tuple[str, str]:
+    """(kind, new email). Kinds: Opt-out, New email, Left / not monitored, Out of office, Reply."""
+    subj, body = _norm(subject), _norm(text)
+    both = f"{subj} {body}"
+    auto = any(w in subj for w in ("automatic reply", "auto reply", "autoreply", "auto-reply", "out of office",
+                                   "away from", "annual leave"))
+    lead_email = (lead_email or "").lower()
+    found = [e.lower().strip(".") for e in _EMAIL_RE.findall(text or "")]
+    others = [e for e in dict.fromkeys(found) if e != lead_email and not any(d in e for d in OUR_DOMAINS)
+              and not e.startswith(("noreply", "no-reply", "donotreply"))]
+    moved = any(w in both for w in _MOVED)
+    if moved and others:
+        same_dom = [e for e in others if lead_email and e.split("@")[-1] == lead_email.split("@")[-1]]
+        return "New email", (same_dom or others)[0]
+    if moved:
+        return "Left / not monitored", ""
+    if not auto and any(w in body for w in _OPTOUT):
+        return "Opt-out", ""
+    if auto or any(w in both for w in _OOO):
+        return "Out of office", ""
+    if any(w in body for w in _OPTOUT):
+        return "Opt-out", ""
+    return "Reply", ""
+
+
+DEFAULT_ACTION = {"Bounced": "Do not email", "Opt-out": "Do not contact", "New email": "Update email",
+                  "Left / not monitored": "Do not email", "Out of office": "Dismiss", "Reply": "Dismiss"}
+KIND_ICON = {"Bounced": "↩️", "Opt-out": "⛔", "New email": "✉️", "Left / not monitored": "🚪", "Out of office": "🏖",
+             "Reply": "💬"}
+
+
+def zoho_api(method: str, path: str, params: Optional[Dict[str, Any]] = None,
+             body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """One Zoho CRM v8 call with this app's key (retries a busy or expired sign-in)."""
+    stt = _zoho_state()
+    resp = None
+    for attempt in range(3):
+        api = stt["api"] or (stt.get("creds") or {}).get("api") or "https://www.zohoapis.eu"
+        try:
+            tok = zoho_token(attempt > 0 and resp is not None and resp.status_code == 401, stt)
+            resp = requests.request(method, f"{api}/crm/v8{path}", params=params, json=body, timeout=25,
+                                    headers={"Authorization": f"Zoho-oauthtoken {tok}"})
+        except requests.exceptions.RequestException as exc:
+            raise ZohoError(f"Couldn't reach Zoho CRM ({exc.__class__.__name__}).")
+        if resp.status_code == 429:
+            time.sleep(2 + attempt * 2)
+            continue
+        if resp.status_code != 401:
+            break
+    if resp is None or resp.status_code == 204:
+        return {}
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    if resp.status_code >= 400:
+        code = str(data.get("code") or "")
+        if code in ("OAUTH_SCOPE_MISMATCH", "NO_PERMISSION"):
+            raise ZohoError("SCOPE: This app's Zoho key can't make changes yet. Renew it once with the new scope in"
+                            " '🔑 Zoho key: set up or renew' above, replace ZOHO_REFRESH_TOKEN in Secrets and reboot.")
+        raise ZohoError(f"Zoho CRM error ({code or resp.status_code}): {data.get('message', '')}".strip())
+    rows = data.get("data") if isinstance(data.get("data"), list) else None
+    if rows and isinstance(rows[0], dict) and str(rows[0].get("status", "success")).lower() not in ("success",):
+        r0 = rows[0]
+        if r0.get("code") in ("OAUTH_SCOPE_MISMATCH", "NO_PERMISSION"):
+            raise ZohoError("SCOPE: This app's Zoho key can't make changes yet. Renew it with the new scope.")
+        raise ZohoError(f"Zoho CRM error: {r0.get('message') or r0.get('code') or 'not saved'}")
+    return data
+
+
+def reply_content(module: str, rid: str, message_id: str, owner: str) -> str:
+    """The text of one synced reply (Zoho's View Email)."""
+    data = zoho_api("GET", f"/{module}/{rid}/Emails/{message_id}", params={"user_id": owner} if owner else None)
+    em = (data.get("Emails") or data.get("email_related_list") or [{}])[0] or {}
+    return html_to_text(em.get("content") or em.get("summary") or "")
+
+
+def apply_clean(module: str, rid: str, action: str, old_email: str, new_email: str, why: str, who: str) -> None:
+    """Makes the approved change in Zoho, with a note saying what and why."""
+    if module not in ("Leads", "Contacts"):
+        raise ZohoError(f"{module} records are changed in Zoho itself (open it with the link).")
+    stamp = datetime.now(UK).strftime("%d %b %Y %H:%M")
+    if action == "Update email":
+        new_email = (new_email or "").strip()
+        if not _EMAIL_RE.fullmatch(new_email):
+            raise ZohoError(f"'{new_email}' isn't a valid email address.")
+        zoho_api("PUT", f"/{module}", body={"data": [{"id": rid, "Email": new_email}]})
+        title, text = "Email address updated", (f"Email changed from {old_email} to {new_email} by {who} via Lead"
+                                                f" Overview on {stamp}.\nWhy: {why}")
+    elif action in ("Do not email", "Do not contact"):
+        tag = TAG_DNC if action == "Do not contact" else (TAG_BOUNCED if why.startswith("Bounced") else TAG_NO_EMAIL)
+        zoho_api("PUT", f"/{module}", body={"data": [{"id": rid, "Email_Opt_Out": True}]})
+        zoho_api("POST", f"/{module}/{rid}/actions/add_tags", body={"tags": [{"name": tag}], "over_write": False})
+        title, text = (f"{action} ({old_email})",
+                       f"Marked '{action}' by {who} via Lead Overview on {stamp}: opted out of email and tagged '{tag}'."
+                       f"\nWhy: {why}")
+    else:
+        return
+    note = {"Note_Title": title, "Note_Content": text, "Parent_Id": {"module": {"api_name": module}, "id": rid}}
+    try:
+        zoho_api("POST", f"/{module}/{rid}/Notes", body={"data": [note]})
+    except ZohoError:
+        pass  # The change itself went through; a missing note isn't worth stopping for
+
+
+def _clean_store() -> Tuple[str, str, str]:
+    repo, _p, token = _eng_store()
+    return repo, _secret("GITHUB_CLEANSE_PATH", "lead_cleanup_log.json"), token
+
+
+def load_clean_store() -> Dict[str, Any]:
+    if "clean_store" in st.session_state:
+        return st.session_state["clean_store"]
+    repo, path, token = _clean_store()
+    data, _status = _fetch_log(repo, path, _secret("GITHUB_BRANCH", "main"), token)
+    data = data if isinstance(data, dict) else {}
+    data.setdefault("handled", {})
+    data.setdefault("replies", {})
+    st.session_state["clean_store"] = data
+    return data
+
+
+def save_clean_store(data: Dict[str, Any]) -> Optional[str]:
+    """Saves what's been handled and the replies already read, so nobody does them twice."""
+    st.session_state["clean_store"] = data
+    repo, path, token = _clean_store()
+    if not (repo and token):
+        return "GITHUB_REPO / GITHUB_TOKEN aren't set, so the clean-up log can't be saved."
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    branch = _secret("GITHUB_BRANCH", "main")
+    content = base64.b64encode(json.dumps(data, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    resp = None
+    try:
+        for _attempt in range(3):
+            cur = requests.get(url, headers=headers, params={"ref": branch}, timeout=15)
+            body = {"message": "Lead Overview: clean-up log", "content": content, "branch": branch}
+            if cur.status_code == 200:
+                body["sha"] = cur.json().get("sha")
+            resp = requests.put(url, headers=headers, json=body, timeout=30)
+            if resp.status_code in (200, 201):
+                return None
+            if resp.status_code not in (409, 422):
+                break
+    except requests.exceptions.RequestException as exc:
+        return f"Couldn't reach GitHub ({exc.__class__.__name__})."
+    return f"GitHub error {resp.status_code if resp is not None else '?'}."
+
+
+def cleanup_items(sends: List[Dict[str, Any]], records: Dict[str, Any], eng_df: pd.DataFrame,
+                  store: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Everything that may need fixing: bounced addresses, and replies synced into Zoho after one of our sends."""
+    latest: Dict[str, Dict[str, Any]] = {}
+    first_sent: Dict[str, datetime] = {}
+    for x in sends:
+        rk = f"{x['module']}/{x['id']}"
+        if rk not in latest or x["sent"] > latest[rk]["sent"]:
+            latest[rk] = x
+        first_sent[rk] = min(first_sent.get(rk, x["sent"]), x["sent"])
+    items: List[Dict[str, Any]] = []
+    if eng_df is not None and not eng_df.empty:
+        for _, r in eng_df[eng_df["Bounced"]].iterrows():
+            key = f"{r['Record']}|bounce|{r['Email']}"
+            items.append({"key": key, "kind": "Bounced", "record": r["Record"], "firm": r["Firm"], "email": r["Email"],
+                          "when": r["Bounced at"] if r["Bounced at"] is not None and not pd.isna(r["Bounced at"]) else r["Sent"],
+                          "detail": r["Reason"] or "Bounced", "new_email": "", "zoho": r["Zoho"], "app": r["App"]})
+    for rk, v in records.items():
+        if rk not in latest or not isinstance(v, dict):
+            continue
+        s = latest[rk]
+        for e in v.get("emails") or []:
+            if e.get("sent") is not False or not e.get("message_id"):
+                continue
+            when = parse_when(e.get("time"))
+            if when and when < first_sent[rk] - timedelta(hours=1):
+                continue  # Older mail, not a reply to our campaigns
+            key = f"{rk}|{e['message_id']}"
+            info = (store.get("replies") or {}).get(key) or {}
+            kind = info.get("kind") or classify_reply(e.get("subject") or "", e.get("summary") or "", s["to"])[0]
+            items.append({"key": key, "kind": kind, "record": rk, "firm": s["firm"], "email": s["to"], "when": when,
+                          "detail": (e.get("subject") or "") + (" · " + info["snippet"] if info.get("snippet") else ""),
+                          "new_email": info.get("new_email") or "", "zoho": zoho_url(s["module"], s["id"]),
+                          "app": s["app"], "read": bool(info), "message_id": e["message_id"], "owner": e.get("owner") or ""})
+    handled = store.get("handled") or {}
+    return [i for i in items if i["key"] not in handled]
+
+
 def render_zoho_connect() -> None:
     have_client = bool(_secret("ZOHO_CLIENT_ID") and _secret("ZOHO_CLIENT_SECRET"))
     render_html('<div style="font-size:.9rem;line-height:1.6;color:var(--muted)">'
                 "See who opened, clicked or bounced, straight from Zoho's own email tracking (the same data behind"
-                " Zoho Signals). One-off setup, read-only: this app can't change anything in Zoho.</div>")
+                " Zoho Signals), and the replies synced from the hello@ inbox. One-off setup. The app only changes Zoho"
+                " when you approve a fix on the Clean-up page (new email, do not email, do not contact).</div>")
     if not have_client:
         st.info("Add **ZOHO_CLIENT_ID** and **ZOHO_CLIENT_SECRET** to this app's Secrets (copy them from Lead Revival's"
                 " Secrets), save, then come back here to finish connecting.")
@@ -3014,9 +3255,122 @@ with st.container(key="card-eng"):
                 g1.download_button("⬇  Bounces (.csv)", data=bx.to_csv(index=False).encode("utf-8-sig"),
                                    file_name=f"bounces_{today.isoformat()}.csv", mime="text/csv", key="dl_bounce", **FULL_WIDTH)
 
+# ---------------- Clean-up: bounces and replies ----------------
+if zoho_configured() and "eng_df" in globals():
+    with st.container(key="card-clean"):
+        section_header("03", "Clean-up", "Bounces, opt-outs, new email addresses and out-of-office replies. Tick what to"
+                       " fix and the app updates Zoho, so no app emails them again.")
+        store = load_clean_store()
+        items = cleanup_items(sends, records, eng_df, store)
+        has_reply_data = any("sent" in e for v in records.values() if isinstance(v, dict)
+                             for e in (v.get("emails") or []))
+        unread = [i for i in items if i["kind"] != "Bounced" and not i.get("read")]
+        c1, c2 = columns([1, 2.4])
+        if c1.button(f"📥  Read {len(unread):,} new {'reply' if len(unread) == 1 else 'replies'}", key="clean_read",
+                     disabled=not unread, **FULL_WIDTH,
+                     help="Opens each new reply in Zoho and sorts it: out of office, new email address, left the"
+                          " company, opt-out or a real reply. Saved for everyone, so it's only done once."):
+            bar = st.progress(0.0, text="Reading replies…")
+            errs = []
+            for n, it in enumerate(unread, 1):
+                mod, rid = it["record"].split("/", 1)
+                try:
+                    text = strip_quoted(reply_content(mod, rid, it["message_id"], it["owner"]))
+                except ZohoError as exc:
+                    errs.append(str(exc))
+                    bar.progress(n / len(unread), text=f"Reading replies · {n:,} of {len(unread):,}")
+                    continue  # Left unread, so it's tried again next time
+                kind, new_email = classify_reply(it["detail"], text, it["email"])
+                store["replies"][it["key"]] = {"kind": kind, "new_email": new_email,
+                                              "snippet": " ".join(text.split())[:220], "at": datetime.now(UK).isoformat()}
+                bar.progress(n / len(unread), text=f"Reading replies · {n:,} of {len(unread):,}")
+            bar.empty()
+            serr = save_clean_store(store)
+            st.session_state["clean_msg"] = (
+                ("warning", f"{len(errs):,} of {len(unread):,} replies couldn't be opened, so they're sorted on their subject"
+                            f" line for now and will be read next time. Zoho said: {errs[-1].replace('SCOPE: ', '')}")
+                if errs else
+                ("warning", f"Sorted, but not saved to GitHub: {serr}") if serr else
+                ("success", f"Read and sorted {len(unread):,} replies."))
+            st.rerun()
+        c2.caption("Replies come from the hello@ inbox synced into Zoho, matched to the lead by email address."
+                   " Click **Check Zoho** above first to pick up the newest ones."
+                   + ("" if has_reply_data else " ⚠️ The saved check is from before replies were included: click"
+                      " **Check Zoho** above once to bring them in."))
+        _cm = st.session_state.pop("clean_msg", None)
+        if _cm:
+            (st.warning if _cm[0] == "warning" else st.success)(_cm[1])
+        counts = {k: sum(1 for i in items if i["kind"] == k) for k in KIND_ICON}
+        render_html('<div class="lo-week">' + "".join(
+            f'<div class="c"><div class="v">{counts[k]:,}</div><div class="l">{KIND_ICON[k]} {k}</div></div>'
+            for k in ("Bounced", "Opt-out", "New email", "Left / not monitored")) + "</div>")
+        st.caption(f"Also: {counts['Out of office']:,} out of office (nothing to do) and {counts['Reply']:,} real"
+                   " replies 💬 (worth a call).")
+        if not items:
+            st.info("Nothing to clean up. 🎉")
+        else:
+            order = {"Opt-out": 0, "New email": 1, "Left / not monitored": 2, "Bounced": 3, "Reply": 4, "Out of office": 5}
+            items.sort(key=lambda i: (order.get(i["kind"], 9), -(i["when"].timestamp() if i["when"] else 0)))
+            show_ooo = st.toggle("Show out-of-office replies", value=False, key="clean_ooo")
+            view_i = [i for i in items if show_ooo or i["kind"] != "Out of office"]
+            cdf = pd.DataFrame([{
+                "Fix": i["kind"] in ("Opt-out", "New email", "Bounced") and bool(i["new_email"] or i["kind"] != "New email"),
+                "Type": f"{KIND_ICON.get(i['kind'], '')} {i['kind']}", "When": _when(i["when"]), "Firm": i["firm"],
+                "Email": i["email"], "New email": i["new_email"], "Action": DEFAULT_ACTION.get(i["kind"], "Dismiss"),
+                "Detail": i["detail"], "App": i["app"], "Zoho": i["zoho"], "key": i["key"]} for i in view_i])
+            ed = st.data_editor(
+                cdf, hide_index=True, num_rows="fixed", key=f"clean_ed_{len(store.get('handled') or {})}",
+                height=min(38 + 35 * len(cdf), 460),
+                column_order=["Fix", "Type", "When", "Firm", "Email", "Action", "New email", "Detail", "App", "Zoho"],
+                disabled=["Type", "When", "Firm", "Email", "Detail", "App", "Zoho"],
+                column_config={
+                    "Fix": st.column_config.CheckboxColumn("Fix", width="small", help="Tick to apply the action"),
+                    "Type": st.column_config.TextColumn("Type", width=150),
+                    "Action": st.column_config.SelectboxColumn("Action", options=CLEAN_ACTIONS, width=130, required=True,
+                                                               help="Dismiss: no change in Zoho, just clears it from"
+                                                                    " this list."),
+                    "New email": st.column_config.TextColumn("New email ✎", width="medium",
+                                                             help="For Update email. Found in the reply; check it first."),
+                    "Detail": st.column_config.TextColumn("Reason / reply", width="large"),
+                    "Zoho": st.column_config.LinkColumn("Zoho", width="small", display_text="Open ↗")})
+            picked = ed[ed["Fix"]]
+            st.caption("Do not email: opts them out of email in Zoho (still callable). Do not contact: also tags them"
+                       f" '{TAG_DNC}', which every app already leaves out. Update email: puts the new address on the"
+                       " lead. Each change adds a note to the record.")
+            a1, _ = columns([1, 2.4])
+            if a1.button(f"✅  Apply {len(picked):,} ticked", type="primary", disabled=picked.empty, key="clean_apply",
+                         **FULL_WIDTH):
+                who = st.session_state.get("eng_who") or "the team"
+                byk = {i["key"]: i for i in view_i}
+                done, errs = 0, []
+                bar = st.progress(0.0, text="Updating Zoho…")
+                for n, (_, row) in enumerate(picked.iterrows(), 1):
+                    it = byk.get(row["key"])
+                    if not it:
+                        continue
+                    mod, rid = it["record"].split("/", 1)
+                    why = (f"Bounced: {it['detail']}" if it["kind"] == "Bounced" else f"{it['kind']} reply: {it['detail']}")
+                    try:
+                        apply_clean(mod, rid, row["Action"], it["email"], str(row["New email"] or ""), why, who)
+                        store["handled"][it["key"]] = {"action": row["Action"], "kind": it["kind"], "record": it["record"],
+                                                       "email": it["email"], "new_email": str(row["New email"] or ""),
+                                                       "by": who, "at": datetime.now(UK).isoformat(timespec="seconds")}
+                        done += 1
+                    except ZohoError as exc:
+                        errs.append(f"{it['firm'] or it['email']}: {str(exc).replace('SCOPE: ', '')}")
+                        if str(exc).startswith("SCOPE: "):
+                            break
+                    bar.progress(n / len(picked), text=f"Updating Zoho · {n:,} of {len(picked):,}")
+                bar.empty()
+                serr = save_clean_store(store) if done else None
+                msg = f"Done: {done:,} updated." + (f" {len(errs):,} not changed. {errs[-1]}" if errs else "") + (
+                    f" (Log not saved to GitHub: {serr})" if serr else "")
+                st.session_state["clean_msg"] = ("warning" if errs or serr else "success", msg)
+                st.rerun()
+
 # ---------------- Weekly summary ----------------
 with st.container(key="card-week"):
-    section_header("03", "Last 7 days summary", "Highlights only, no company names. Download the PDF or copy the text"
+    section_header("04", "Last 7 days summary", "Highlights only, no company names. Download the PDF or copy the text"
                    " into an email for the team.")
     _wc, _ = st.columns([1, 3])
     wk_end = _wc.date_input("Week ending", value=today, max_value=today, format="DD/MM/YYYY", key="wk_end",
@@ -3056,7 +3410,7 @@ _sv_sends, _sv_done_list = survey_links(logs)
 if _sv_sends or _sv_done_list:
     with st.container(key="card-surveys"):
         n_done = sum(1 for x in _sv_sends if x["completed"])
-        section_header("04", "Quote surveys",
+        section_header("05", "Quote surveys",
                        f"{len(_sv_sends)} sent · {n_done} completed · {len(_sv_done_list)} forms received in total."
                        " Each survey email is matched to the answers that came back (by Zoho lead, then email).")
         _ev_sv = events[events["Activity"].isin(["Survey sent", "Survey completed"]) & events["When"].notna()].copy()
@@ -3130,7 +3484,7 @@ if _sv_sends or _sv_done_list:
 # ---------------- Table ----------------
 
 with st.container(key="card-table"):
-    section_header("05", "All activity", "Newest first. Filter, search, then open any record in Zoho.")
+    section_header("06", "All activity", "Newest first. Filter, search, then open any record in Zoho.")
     f1, f2, f3, f4 = st.columns([1, 1.3, 1.3, 1.4])
     with f1:
         period = st.selectbox("Period", ["Today", "Last 7 days", "Last 30 days", "This month", "All time"], index=4)

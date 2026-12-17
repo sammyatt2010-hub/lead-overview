@@ -2835,7 +2835,9 @@ def classify_reply(subject: str, text: str, lead_email: str) -> Tuple[str, str]:
         return "New email", (same_dom or others)[0]
     if moved:
         return "Left / not monitored", ""
-    if not auto and any(w in body for w in _OPTOUT):
+    # Opt-outs often say it in the subject line alone ("No thanks", "Unsubscribe"). Ours never contain these words.
+    subj_own = re.sub(r"^((re|fw|fwd|aw|sv)\s*:\s*)+", "", subj)
+    if not auto and (any(w in body for w in _OPTOUT) or any(w in subj_own for w in _OPTOUT)):
         return "Opt-out", ""
     if auto or any(w in both for w in _OOO):
         return "Out of office", ""
@@ -3000,6 +3002,8 @@ def cleanup_items(sends: List[Dict[str, Any]], records: Dict[str, Any], eng_df: 
             if info.get("new_email") and info["new_email"].split("@")[0].startswith(ROLE_SENDERS):
                 info.update(kind="Left / not monitored", new_email="")  # e.g. postmaster@ picked up from a bounce
             kind = info.get("kind") or classify_reply(e.get("subject") or "", e.get("summary") or "", s["to"])[0]
+            if kind == "Reply":  # Sorted before the subject line counted: look again
+                kind = classify_reply(e.get("subject") or "", info.get("snippet") or e.get("summary") or "", s["to"])[0]
             items.append({"key": key, "kind": kind, "record": rk, "firm": s["firm"], "email": s["to"], "when": when,
                           "detail": (e.get("subject") or "") + (" · " + info["snippet"] if info.get("snippet") else ""),
                           "new_email": info.get("new_email") or "", "zoho": zoho_url(s["module"], s["id"]),

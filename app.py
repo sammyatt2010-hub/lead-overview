@@ -2793,6 +2793,9 @@ _OPTOUT = ("unsubscribe", "remove me", "remove us", "remove my", "remove our", "
            "please remove", "delete my", "delete our", "spam", "gdpr")
 _QUOTE_MARKERS = (r"^\s*from:\s", r"^\s*-+\s*original message", r"^\s*on .{3,120} wrote:", r"^\s*_{6,}",
                   r"^\s*sent from my", r"^\s*>")
+# Mail-system addresses are never a person's new email
+ROLE_SENDERS = ("postmaster", "mailer-daemon", "mailerdaemon", "abuse", "noreply", "no-reply", "donotreply",
+                "do-not-reply", "bounce", "bounces", "autoreply", "auto-reply", "microsoftexchange")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
@@ -2825,7 +2828,7 @@ def classify_reply(subject: str, text: str, lead_email: str) -> Tuple[str, str]:
     lead_email = (lead_email or "").lower()
     found = [e.lower().strip(".") for e in _EMAIL_RE.findall(text or "")]
     others = [e for e in dict.fromkeys(found) if e != lead_email and not any(d in e for d in OUR_DOMAINS)
-              and not e.startswith(("noreply", "no-reply", "donotreply"))]
+              and not e.split("@")[0].startswith(ROLE_SENDERS)]
     moved = any(w in both for w in _MOVED)
     if moved and others:
         same_dom = [e for e in others if lead_email and e.split("@")[-1] == lead_email.split("@")[-1]]
@@ -2993,7 +2996,9 @@ def cleanup_items(sends: List[Dict[str, Any]], records: Dict[str, Any], eng_df: 
             if when and when < first_sent[rk] - timedelta(hours=1):
                 continue  # Older mail, not a reply to our campaigns
             key = f"{rk}|{e['message_id']}"
-            info = (store.get("replies") or {}).get(key) or {}
+            info = dict((store.get("replies") or {}).get(key) or {})
+            if info.get("new_email") and info["new_email"].split("@")[0].startswith(ROLE_SENDERS):
+                info.update(kind="Left / not monitored", new_email="")  # e.g. postmaster@ picked up from a bounce
             kind = info.get("kind") or classify_reply(e.get("subject") or "", e.get("summary") or "", s["to"])[0]
             items.append({"key": key, "kind": kind, "record": rk, "firm": s["firm"], "email": s["to"], "when": when,
                           "detail": (e.get("subject") or "") + (" · " + info["snippet"] if info.get("snippet") else ""),

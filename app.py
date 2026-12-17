@@ -2791,7 +2791,14 @@ _OPTOUT = ("unsubscribe", "remove me", "remove us", "remove my", "remove our", "
            "do not contact", "don't contact", "dont contact", "do not email", "don't email", "dont email",
            "stop emailing", "stop sending", "no thanks", "no thank you", "not interested", "opt out", "opt-out",
            "please remove", "delete my", "delete our", "spam", "gdpr")
-_QUOTE_MARKERS = (r"^\s*from:\s", r"^\s*-+\s*original message", r"^\s*on .{3,120} wrote:", r"^\s*_{6,}",
+# Helpdesk / ticket systems that answer automatically ("Ticket Received - INC-920378")
+_AUTO_ACK_SUBJ = ("ticket received", "request received", "we have received", "has been received", "auto-acknowledg",
+                  "thank you for contacting", "thanks for contacting", "new ticket", "ticket created",
+                  "case created", "your request", "delivery status notification")
+_AUTO_ACK_BODY = ("ticket has been created", "ticket has been received", "your ticket", "ticket number",
+                  "reference number", "case number", "we have received your", "has been logged",
+                  "this is an automated", "automated response", "do not reply to this", "please do not reply")
+_QUOTE_MARKERS = (r"^\s*to view the status of the ticket", r"^\s*from:\s", r"^\s*-+\s*original message", r"^\s*on .{3,120} wrote:", r"^\s*_{6,}",
                   r"^\s*sent from my", r"^\s*>")
 # Mail-system addresses are never a person's new email
 ROLE_SENDERS = ("postmaster", "mailer-daemon", "mailerdaemon", "abuse", "noreply", "no-reply", "donotreply",
@@ -2823,8 +2830,10 @@ def classify_reply(subject: str, text: str, lead_email: str) -> Tuple[str, str]:
     """(kind, new email). Kinds: Opt-out, New email, Left / not monitored, Out of office, Reply."""
     subj, body = _norm(subject), _norm(text)
     both = f"{subj} {body}"
-    auto = any(w in subj for w in ("automatic reply", "auto reply", "autoreply", "auto-reply", "out of office",
-                                   "away from", "annual leave"))
+    subj_own = re.sub(r"^((re|fw|fwd|aw|sv)\s*:\s*)+", "", subj)
+    ack = any(w in subj_own for w in _AUTO_ACK_SUBJ)  # Ticket systems; a person replying "Re: [#INC…]" isn't one
+    auto = ack or any(w in subj for w in ("automatic reply", "auto reply", "autoreply", "auto-reply", "out of office",
+                                          "away from", "annual leave"))
     lead_email = (lead_email or "").lower()
     found = [e.lower().strip(".") for e in _EMAIL_RE.findall(text or "")]
     others = [e for e in dict.fromkeys(found) if e != lead_email and not any(d in e for d in OUR_DOMAINS)
@@ -2836,10 +2845,9 @@ def classify_reply(subject: str, text: str, lead_email: str) -> Tuple[str, str]:
     if moved:
         return "Left / not monitored", ""
     # Opt-outs often say it in the subject line alone ("No thanks", "Unsubscribe"). Ours never contain these words.
-    subj_own = re.sub(r"^((re|fw|fwd|aw|sv)\s*:\s*)+", "", subj)
     if not auto and (any(w in body for w in _OPTOUT) or any(w in subj_own for w in _OPTOUT)):
         return "Opt-out", ""
-    if auto or any(w in both for w in _OOO):
+    if auto or any(w in both for w in _OOO) or any(w in body for w in _AUTO_ACK_BODY):
         return "Out of office", ""
     if any(w in body for w in _OPTOUT):
         return "Opt-out", ""
@@ -2850,6 +2858,49 @@ DEFAULT_ACTION = {"Bounced": "Do not email", "Opt-out": "Do not contact", "New e
                   "Left / not monitored": "Do not email", "Out of office": "Dismiss", "Reply": "Dismiss"}
 KIND_ICON = {"Bounced": "↩️", "Opt-out": "⛔", "New email": "✉️", "Left / not monitored": "🚪", "Out of office": "🏖",
              "Reply": "💬"}
+KIND_LABEL = {"Out of office": "Out of office / auto-reply"}
+KIND_RANK = {"Opt-out": 0, "New email": 1, "Left / not monitored": 2, "Reply": 3, "Out of office": 4}
+
+
+def read_replies(items: List[Dict[str, Any]], store: Dict[str, Any], progress=None) -> List[str]:
+    """Opens each reply in Zoho, keeps just the new part and sorts it. Returns errors (those stay unread)."""
+    errs: List[str] = []
+    for n, it in enumerate(items, 1):
+        mod, rid = it["record"].split("/", 1)
+        try:
+            text = strip_quoted(reply_content(mod, rid, it["message_id"], it["owner"]))
+        except ZohoError as exc:
+            errs.append(str(exc))
+        else:
+            kind, new_email = classify_reply(it["subject"], text, it["email"])
+            store["replies"][it["key"]] = {"kind": kind, "new_email": new_email,
+                                          "snippet": " ".join(text.split())[:220], "at": datetime.now(UK).isoformat()}
+        if progress:
+            progress(n / len(items), f"Reading replies · {n:,} of {len(items):,}")
+    return errs
+
+
+def group_by_lead(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One row per lead for replies: the strongest one wins (an opt-out beats a ticket acknowledgement)."""
+    out, by_rec = [], {}
+    for i in items:
+        if i["kind"] == "Bounced":
+            out.append(dict(i, keys=[i["key"]]))
+            continue
+        cur = by_rec.get(i["record"])
+        if cur is None:
+            by_rec[i["record"]] = dict(i, keys=[i["key"]], n=1)
+            continue
+        cur["keys"].append(i["key"])
+        cur["n"] += 1
+        if KIND_RANK.get(i["kind"], 9) < KIND_RANK.get(cur["kind"], 9):
+            keep = cur["keys"], cur["n"]
+            by_rec[i["record"]] = dict(i, keys=keep[0], n=keep[1])
+    for g in by_rec.values():
+        if g["n"] > 1:
+            g["detail"] = f"{g['detail']}  (+{g['n'] - 1} more {'reply' if g['n'] == 2 else 'replies'})"
+        out.append(g)
+    return out
 
 
 def zoho_api(method: str, path: str, params: Optional[Dict[str, Any]] = None,
@@ -3008,6 +3059,7 @@ def cleanup_items(sends: List[Dict[str, Any]], records: Dict[str, Any], eng_df: 
             if kind == "Reply":  # Sorted before the subject line counted: look again
                 kind = classify_reply(e.get("subject") or "", info.get("snippet") or e.get("summary") or "", s["to"])[0]
             items.append({"key": key, "kind": kind, "record": rk, "firm": s["firm"], "email": s["to"], "when": when,
+                          "subject": e.get("subject") or "",
                           "detail": (e.get("subject") or "") + (" · " + info["snippet"] if info.get("snippet") else ""),
                           "new_email": info.get("new_email") or "", "zoho": zoho_url(s["module"], s["id"]),
                           "app": s["app"], "read": bool(info), "message_id": e["message_id"], "owner": e.get("owner") or ""})
@@ -3107,6 +3159,7 @@ with st.container(key="card-eng"):
                 st.session_state["eng_msg"] = (
                     ("warning", f"Checked, but not saved to GitHub: {save_err}. It shows until you leave the page.")
                     if save_err else ("success", f"Checked {len(fresh):,} records in Zoho and saved for everyone."))
+                st.session_state.pop("clean_auto_tried", None)  # Read any new replies straight away
                 if not eng_err:
                     st.rerun()  # Redraw with the new results (and an up-to-date count on the button)
                 saved = new_saved
@@ -3290,25 +3343,26 @@ if zoho_configured() and "eng_df" in globals():
         has_reply_data = any("sent" in e for v in records.values() if isinstance(v, dict)
                              for e in (v.get("emails") or []))
         unread = [i for i in items if i["kind"] != "Bounced" and not i.get("read")]
+        auto_n = 60  # New replies are read automatically when the page opens (a handful of Zoho calls)
+        if unread and not st.session_state.get("clean_auto_tried"):
+            st.session_state["clean_auto_tried"] = True
+            with st.spinner(f"Reading {min(len(unread), auto_n):,} new {'reply' if len(unread) == 1 else 'replies'} from Zoho…"):
+                errs = read_replies(unread[:auto_n], store)
+            serr = save_clean_store(store) if len(errs) < min(len(unread), auto_n) else None
+            if errs:
+                st.session_state["clean_msg"] = ("warning", f"{len(errs):,} new {'reply' if len(errs) == 1 else 'replies'}"
+                                                 " couldn't be opened, so they're sorted on the subject line for now."
+                                                 f" Zoho said: {errs[-1].replace('SCOPE: ', '')}")
+            elif serr:
+                st.session_state["clean_msg"] = ("warning", f"Replies sorted, but not saved to GitHub: {serr}")
+            st.rerun()
         c1, c2 = columns([1, 2.4])
         if c1.button(f"📥  Read {len(unread):,} new {'reply' if len(unread) == 1 else 'replies'}", key="clean_read",
                      disabled=not unread, **FULL_WIDTH,
-                     help="Opens each new reply in Zoho and sorts it: out of office, new email address, left the"
-                          " company, opt-out or a real reply. Saved for everyone, so it's only done once."):
+                     help="New replies are read automatically when the page opens. Use this for any left over (it reads"
+                          " them all), or after clicking Check Zoho."):
             bar = st.progress(0.0, text="Reading replies…")
-            errs = []
-            for n, it in enumerate(unread, 1):
-                mod, rid = it["record"].split("/", 1)
-                try:
-                    text = strip_quoted(reply_content(mod, rid, it["message_id"], it["owner"]))
-                except ZohoError as exc:
-                    errs.append(str(exc))
-                    bar.progress(n / len(unread), text=f"Reading replies · {n:,} of {len(unread):,}")
-                    continue  # Left unread, so it's tried again next time
-                kind, new_email = classify_reply(it["detail"], text, it["email"])
-                store["replies"][it["key"]] = {"kind": kind, "new_email": new_email,
-                                              "snippet": " ".join(text.split())[:220], "at": datetime.now(UK).isoformat()}
-                bar.progress(n / len(unread), text=f"Reading replies · {n:,} of {len(unread):,}")
+            errs = read_replies(unread, store, lambda f, t: bar.progress(min(f, 1.0), text=t))
             bar.empty()
             serr = save_clean_store(store)
             st.session_state["clean_msg"] = (
@@ -3325,18 +3379,20 @@ if zoho_configured() and "eng_df" in globals():
         _cm = st.session_state.pop("clean_msg", None)
         if _cm:
             (st.warning if _cm[0] == "warning" else st.success)(_cm[1])
+        items = group_by_lead(items)
         counts = {k: sum(1 for i in items if i["kind"] == k) for k in KIND_ICON}
         render_html('<div class="lo-week">' + "".join(
             f'<div class="c"><div class="v">{counts[k]:,}</div><div class="l">{KIND_ICON[k]} {k}</div></div>'
             for k in ("Bounced", "Opt-out", "New email", "Left / not monitored")) + "</div>")
-        st.caption(f"Also: {counts['Out of office']:,} out of office (nothing to do) and {counts['Reply']:,} real"
+        st.caption(f"Also: {counts['Out of office']:,} out of office or automatic replies such as ticket"
+                   " acknowledgements (nothing to do) and {counts['Reply']:,} real"
                    " replies 💬 (worth a call).")
         if not items:
             st.info("Nothing to clean up. 🎉")
         else:
             order = {"Opt-out": 0, "New email": 1, "Left / not monitored": 2, "Bounced": 3, "Reply": 4, "Out of office": 5}
             items.sort(key=lambda i: (order.get(i["kind"], 9), -(i["when"].timestamp() if i["when"] else 0)))
-            show_ooo = st.toggle("Show out-of-office replies", value=False, key="clean_ooo")
+            show_ooo = st.toggle("Show out-of-office and automatic replies", value=False, key="clean_ooo")
             view_i = [i for i in items if show_ooo or i["kind"] != "Out of office"]
         if items and not view_i:
             st.info("Only out-of-office replies are left, and there's nothing to do for those. Switch on **Show"
@@ -3344,7 +3400,7 @@ if zoho_configured() and "eng_df" in globals():
         elif items:
             cdf = pd.DataFrame([{
                 "Fix": i["kind"] in ("Opt-out", "New email", "Bounced") and bool(i["new_email"] or i["kind"] != "New email"),
-                "Type": f"{KIND_ICON.get(i['kind'], '')} {i['kind']}", "When": _when(i["when"]), "Firm": i["firm"],
+                "Type": f"{KIND_ICON.get(i['kind'], '')} {KIND_LABEL.get(i['kind'], i['kind'])}", "When": _when(i["when"]), "Firm": i["firm"],
                 "Email": i["email"], "New email": i["new_email"], "Action": DEFAULT_ACTION.get(i["kind"], "Dismiss"),
                 "Detail": i["detail"], "App": i["app"], "Zoho": i["zoho"], "key": i["key"]} for i in view_i],
                 columns=["Fix", "Type", "When", "Firm", "Email", "New email", "Action", "Detail", "App", "Zoho", "key"])
@@ -3382,7 +3438,8 @@ if zoho_configured() and "eng_df" in globals():
                     why = (f"Bounced: {it['detail']}" if it["kind"] == "Bounced" else f"{it['kind']} reply: {it['detail']}")
                     try:
                         apply_clean(mod, rid, row["Action"], it["email"], str(row["New email"] or ""), why, who)
-                        store["handled"][it["key"]] = {"action": row["Action"], "kind": it["kind"], "record": it["record"],
+                        for _k in it.get("keys") or [it["key"]]:  # Every reply from this lead is dealt with
+                            store["handled"][_k] = {"action": row["Action"], "kind": it["kind"], "record": it["record"],
                                                        "email": it["email"], "new_email": str(row["New email"] or ""),
                                                        "by": who, "at": datetime.now(UK).isoformat(timespec="seconds")}
                         done += 1

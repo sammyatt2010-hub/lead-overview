@@ -762,8 +762,7 @@ def _week_eng_detail(eng: Optional[pd.DataFrame], start: date, end: date) -> Opt
 
 
 def eng_sentence(r: Dict[str, Any]) -> str:
-    return (f"Of {r['sent']:,} emails sent from Zoho, {pct(r['open_rate'])} were opened and {pct(r['click_rate'])} clicked;"
-            f" {r['bounced']:,} bounced ({pct(r['bounce_rate'])}).")
+    return f"Of {r['sent']:,} emails sent from Zoho, {pct(r['open_rate'])} were opened and {pct(r['click_rate'])} clicked."
 
 
 def _change(now_v: int, before: int) -> str:
@@ -784,7 +783,7 @@ def weekly_text(ws: Dict[str, Any]) -> str:
     if it.get("week"):
         ie = it.get("eng")
         lines.append(f"- IT support pitch: {it['week']:,} businesses emailed ({it['all']:,} in total)"
-                     + (f"; {pct(ie['open_rate'])} opened, {pct(ie['click_rate'])} clicked, {it['hot']:,} hot leads to call"
+                     + (f"; {pct(ie['open_rate'])} opened, {pct(ie['click_rate'])} clicked, {it['hot']:,} customer engagements"
                         if ie and ie["sent"] else ""))
     cl = ws.get("clean")
     if cl and cl["total"]:
@@ -1939,8 +1938,8 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
     if it["week"]:
         _ie = it.get("eng")
         bullets.append(f"IT support pitch: {it['week']:,} businesses emailed this week ({it['all']:,} in total)"
-                       + (f"; {pct(_ie['open_rate'])} opened, {pct(_ie['click_rate'])} clicked and {it['hot']:,} hot"
-                          " leads to call." if _ie and _ie["sent"] else "."))
+                       + (f"; {pct(_ie['open_rate'])} opened, {pct(_ie['click_rate'])} clicked and {it['hot']:,} customer"
+                          " engagements (people who opened or clicked)." if _ie and _ie["sent"] else "."))
     if cl and cl["total"]:
         bullets.append(f"Data clean-up: {cl['optout']:,} opt-outs honoured, {cl['updated']:,} email addresses updated from"
                        f" replies and {cl['stopped']:,} dead addresses stopped, all in Zoho automatically after a quick"
@@ -2013,7 +2012,7 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
          ("", None), OPEN_COL),
         (pct(ie.get("click_rate")) if ie else "–", f"Clicked · {ie.get('clicked', 0):,} businesses" if ie else "Clicked",
          ("", None), CLICK_COL),
-        (f"{it.get('hot', 0):,}", "Hot IT leads to call", ("Opened or clicked", None), None),
+        (f"{it.get('hot', 0):,}", "IT customer engagements", ("Opened or clicked", None), None),
     ]
     tw4 = (CW - 3 * 4) / 4
     for i, (big, lab, (chg, good), col) in enumerate(tiles):
@@ -2033,8 +2032,8 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
     rows_c = ws.get("camp_rows") or []
     ch_c = 24 + 7.4 * max(len(rows_c), 1)
     card(y, ch_c)
-    y1 = section("01", "Campaigns this week", "Every campaign that went out, with Zoho's opens, clicks and bounces.", y + 6)
-    cols_c = [("SENT", 18), ("ALL TIME", 20), ("OPENED", 18), ("CLICKED", 18), ("BOUNCED", 18)]
+    y1 = section("01", "Campaigns this week", "Every campaign that went out, with Zoho's opens and clicks.", y + 6)
+    cols_c = [("SENT", 20), ("ALL TIME", 22), ("OPENED", 20), ("CLICKED", 20)]
     hx = W - L - 6 - sum(c[1] for c in cols_c)
     font("B", 6, MUTED, 0.4)
     cx = hx
@@ -2053,7 +2052,7 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         text(L + 11.5, ry, r["name"] + ("  ·  Lead Revival" if r["name"] not in APPS else ""))
         e_ = r.get("eng")
         vals = [f"{r['week']:,}", f"{r['all']:,}", pct(e_["open_rate"]) if e_ else "–",
-                pct(e_["click_rate"]) if e_ else "–", f"{e_['bounced']:,}" if e_ else "–"]
+                pct(e_["click_rate"]) if e_ else "–"]
         cx = hx
         for (nm, cwid), v in zip(cols_c, vals):
             font("B" if nm == "SENT" else "", 8, TEXT)
@@ -2067,8 +2066,8 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
 
     # Card 02: data clean-up
     card(y, 80)
-    y2 = section("02", "Data clean-up", "Replies and bounces read from Zoho; each fix approved once, then made in Zoho for"
-                 " every app.", y + 6)
+    y2 = section("02", "Data clean-up", "Replies read from Zoho and sorted automatically; each fix approved once, then made"
+                 " in Zoho for every app.", y + 6)
     cdata = cl or {"optout": 0, "updated": 0, "stopped": 0, "optout_all": 0, "updated_all": 0, "stopped_all": 0,
                    "total_all": 0, "pending": None}
     ctiles = [
@@ -2093,8 +2092,8 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
     how = [
         "Opt-outs (\"please remove us\", \"no thanks\") are opted out of email and tagged Not Interested - DNC, so no app"
         " contacts them again.",
-        "When someone has left, their reply's new address goes onto the lead; dead and bounced addresses are opted out of"
-        " email but can still be called.",
+        "When someone has left, their reply's new address goes onto the lead; dead addresses are opted out of email"
+        " automatically, with no manual admin in Zoho.",
         "Out-of-office and helpdesk auto-replies are set aside automatically, and existing customers are left out of"
         " every send.",
     ]
@@ -2114,7 +2113,7 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         font("B", 6.8, ACC2, 0.9)
         text(L + 12, 12.4, "ENGAGEMENT · FROM ZOHO EMAIL TRACKING")
         font("X", 15, TEXT, -0.2)
-        text(L + 12, 17.6, "Opens, clicks & bounces")
+        text(L + 12, 17.6, "Opens, clicks & customer engagements")
         font("", 8, MUTED)
         text(L, 27, f"Emails sent from Zoho, {_rng(ws).replace(' - ', ' – ')}. Open and click rates are out of delivered emails.")
         pdf.set_draw_color(*BORDER)
@@ -2134,8 +2133,7 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
             (f"{cur['sent']:,}", "Emails tracked", (f"{cur['delivered']:,} delivered", None), None),
             (pct(cur["open_rate"]), f"Open rate · {cur['opened']:,} opened", pts(cur["open_rate"], prev and prev["open_rate"]), OPEN_COL),
             (pct(cur["click_rate"]), f"Click rate · {cur['clicked']:,} clicked", pts(cur["click_rate"], prev and prev["click_rate"]), CLICK_COL),
-            (pct(cur["bounce_rate"]), f"Bounce rate · {cur['bounced']:,} bounced",
-             pts(cur["bounce_rate"], prev and prev["bounce_rate"], lower_better=True), None),
+            (f"{ed['hot']:,}", "Customer engagements", ("Opened or clicked", None), None),
         ]
         tw4 = (CW - 3 * 4) / 4
         for i, (big, lab, (chg, good), col) in enumerate(tiles):
@@ -2157,7 +2155,7 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
             box(x, yy, w, h, SURF, r=3.2, stroke=BORDER)
             font("B", 8.6, TEXT)
             text(x + 5, yy + 4, title)
-            cols = [("Tracked", 15), ("Opened", 15), ("Clicked", 15), ("Bounced", 16)]
+            cols = [("Tracked", 18), ("Opened", 18), ("Clicked", 18)]
             hx = x + w - 5 - sum(c[1] for c in cols)
             font("B", 6, MUTED, 0.4)
             cx = hx
@@ -2174,7 +2172,7 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
                     pdf.ellipse(x + 5, ry + 2.4, 2.2, 2.2, "F")
                 font("B", 7.8, TEXT)
                 text(x + (9 if col else 5), ry + 1.2, name)
-                vals = [f"{r['sent']:,}", pct(r["open_rate"]), pct(r["click_rate"]), f"{r['bounced']:,}"]
+                vals = [f"{r['sent']:,}", pct(r["open_rate"]), pct(r["click_rate"])]
                 cx = hx
                 for (cname, cwid), v in zip(cols, vals):
                     font("B" if cname in ("Opened", "Clicked") else "", 7.8, TEXT)
@@ -2235,11 +2233,13 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
                 text(ch_x + slot * (i + 0.5) - 6, base - ch_h * n_o / dmax - 6.2, f"{n_o}", 12, 4, "C")
         y += 90
 
-        # Two call-outs: who to call, what to clean up
+        # Call-out: customer engagements
         for i, (big, lab, sub, col) in enumerate([
-                (f"{ed['hot']:,}", "Hot leads to call", "Opened or clicked this week. Names and links are on the dashboard.", ACC),
-                (f"{ed['bounces']:,}", "Bounced addresses", "Worth correcting in Zoho. The list is on the dashboard.", BAD)]):
-            x = L + i * (half + 4)
+                (f"{ed['hot']:,}", "Customer engagements",
+                 "People who opened or clicked an email this week: really good interactions. Names and links are on the"
+                 " dashboard.", ACC)]):
+            x = L
+            half = CW
             box(x, y, half, 24, SURF, r=3.2, stroke=BORDER)
             box(x + 4.5, y + 4.5, 1.3, 15, col, r=0.65)
             font("X", 20, TEXT, -0.4)
@@ -3353,7 +3353,7 @@ def render_zoho_connect() -> None:
 
 
 with st.container(key="card-eng"):
-    section_header("02", "Engagement", "Opens, clicks and bounces on emails sent from Zoho, with who to call first.")
+    section_header("02", "Engagement", "Opens, clicks and customer engagements on emails sent from Zoho.")
     if not zoho_configured():
         render_zoho_connect()
     else:
@@ -3456,6 +3456,7 @@ with st.container(key="card-eng"):
                 good = (diff < 0) if lower_better else (diff > 0)
                 return (f'<div class="d {"up" if good else "flat"}">{"+" if diff >= 0 else ""}{diff} pts vs previous week</div>')
 
+            _n_eng = int(cur_e[(cur_e["Opened"] | cur_e["Clicked"]) & ~cur_e["Bounced"]]["Record"].nunique()) if len(cur_e) else 0
             render_html(
                 '<div class="lo-week">'
                 f'<div class="c"><div class="v">{r["sent"]:,}</div><div class="l">Emails tracked</div>'
@@ -3464,8 +3465,8 @@ with st.container(key="card-eng"):
                 f'{_cmp(r["open_rate"], prev_r and prev_r["open_rate"])}</div>'
                 f'<div class="c"><div class="v">{pct(r["click_rate"])}</div><div class="l">Click rate · {r["clicked"]:,} clicked</div>'
                 f'{_cmp(r["click_rate"], prev_r and prev_r["click_rate"])}</div>'
-                f'<div class="c"><div class="v">{pct(r["bounce_rate"])}</div><div class="l">Bounce rate · {r["bounced"]:,} bounced</div>'
-                f'{_cmp(r["bounce_rate"], prev_r and prev_r["bounce_rate"], lower_better=True)}</div>'
+                f'<div class="c"><div class="v">{_n_eng:,}</div><div class="l">Customer engagements</div>'
+                '<div class="d flat">Opened or clicked</div></div>'
                 "</div>"
             )
             missing = int((~cur_e["Found"]).sum())
@@ -3483,8 +3484,8 @@ with st.container(key="card-eng"):
                     rr = eng_rates(cur_e[cur_e[col] == k])
                     if rr["sent"]:
                         out.append({col: k, "Tracked": rr["sent"], "Opened": pct(rr["open_rate"]),
-                                    "Clicked": pct(rr["click_rate"]), "Bounced": f'{rr["bounced"]:,} ({pct(rr["bounce_rate"])})'})
-                return pd.DataFrame(out, columns=[col, "Tracked", "Opened", "Clicked", "Bounced"])
+                                    "Clicked": pct(rr["click_rate"])})
+                return pd.DataFrame(out, columns=[col, "Tracked", "Opened", "Clicked"])
 
             b1, b2 = st.columns(2)
             with b1:
@@ -3542,7 +3543,7 @@ with st.container(key="card-eng"):
                 hot["Signal"] = hot.apply(lambda x: f"🔥 Clicked ×{x['Clicks']}" if x["Clicked"] else
                                           (f"Opened ×{x['Opens']}" if x["Opens"] > 1 else "Opened"), axis=1)
                 hot = hot.sort_values(["Clicked", "Opens", "Last seen"], ascending=[False, False, False])
-            st.markdown(f"**🔥 Hot leads · who to call first** · {len(hot):,} opened or clicked in the {eng_period.lower()}")
+            st.markdown(f"**🔥 Customer engagements** · {len(hot):,} opened or clicked in the {eng_period.lower()}")
             if hot.empty:
                 st.caption("No opens or clicks in this period yet.")
             else:
@@ -3559,30 +3560,10 @@ with st.container(key="card-eng"):
                 hx = hot[["Signal", "Last seen", "Firm", "Contact", "Email", "App", "Subject", "Zoho"]].copy()
                 hx["Last seen"] = hx["Last seen"].apply(lambda d: d.strftime("%Y-%m-%d %H:%M"))
                 h1, _ = columns([1, 3])
-                h1.download_button("⬇  Hot leads (.csv)", data=hx.to_csv(index=False).encode("utf-8-sig"),
-                                   file_name=f"hot_leads_{today.isoformat()}.csv", mime="text/csv", key="dl_hot", **FULL_WIDTH)
+                h1.download_button("⬇  Customer engagements (.csv)", data=hx.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name=f"customer_engagements_{today.isoformat()}.csv", mime="text/csv", key="dl_hot", **FULL_WIDTH)
 
-            # Bounces: addresses to clean up in Zoho
-            bounced = cur_e[cur_e["Bounced"]].sort_values("Sent", ascending=False)
-            st.markdown(f"**↩️ Bounced · clean these up in Zoho** · {len(bounced):,} in the {eng_period.lower()}")
-            if bounced.empty:
-                st.caption("No bounces in this period.")
-            else:
-                show_b = bounced.copy()
-                show_b["Bounced at"] = show_b.apply(lambda x: _when(x["Bounced at"]) or _when(x["Sent"]), axis=1)
-                _table(show_b, height=min(38 + 35 * len(show_b), 360),
-                       column_order=["Bounced at", "Email", "Firm", "Contact", "Reason", "App", "Zoho"],
-                       column_config={
-                           "Bounced at": st.column_config.TextColumn("Bounced", width=130),
-                           "Email": st.column_config.TextColumn("Email address", width="medium"),
-                           "Firm": st.column_config.TextColumn("Firm / customer", width="medium"),
-                           "Reason": st.column_config.TextColumn("Why", width="large"),
-                           "Zoho": st.column_config.LinkColumn("Zoho", width="small", display_text="Open ↗")})
-                bx = bounced[["Sent", "Email", "Firm", "Contact", "Reason", "App", "Zoho"]].copy()
-                bx["Sent"] = bx["Sent"].apply(lambda d: d.strftime("%Y-%m-%d %H:%M"))
-                g1, _ = columns([1, 3])
-                g1.download_button("⬇  Bounces (.csv)", data=bx.to_csv(index=False).encode("utf-8-sig"),
-                                   file_name=f"bounces_{today.isoformat()}.csv", mime="text/csv", key="dl_bounce", **FULL_WIDTH)
+            # Bounced addresses aren't listed here: the Clean-up section below opts them out in one click
 
 # ---------------- Clean-up: bounces and replies ----------------
 if zoho_configured() and "eng_df" in globals():

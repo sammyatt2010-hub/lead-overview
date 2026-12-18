@@ -365,6 +365,31 @@ def how_sent(rec: Dict[str, Any]) -> str:
 QUOTE_SURVEY = "Quote survey"
 
 
+def lr_marks(logs: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
+    """Lead Revival's logs and the mark put in front of each email's detail ('💻 IT support · ')."""
+    m = {"lr_sent": "", "lr_cctv": "📹 CCTV notice · ", "lr_bb": "🌐 Broadband offer · ",
+         "lr_combo": "🛡 CCTV + broadband · ", "lr_nursery": "🧸 Nursery CCTV · ", "lr_it": "💻 IT support · ",
+         **{f"lr_crm_{k}": f"{e} Call Scope × {n} · " for k, n, e in CALLSCOPE_CRMS}}
+    for _k, _m in (logs.get("_lr_custom_marks") or {}).items():  # Campaigns made on Lead Revival's News radar
+        m[_k] = _m
+    return m
+
+
+IT_CAMPAIGN = "IT support"
+
+
+def campaign_label(app: str, detail: str = "", mark: Optional[str] = None) -> str:
+    """Plain campaign name, no emoji: 'IT support', 'CCTV notice', 'Telecoms pitch', or the app for other apps."""
+    if app != "Lead Revival":
+        return app
+    m = mark if mark is not None else (str(detail).split(" · ")[0] + " · " if " · " in str(detail)
+                                       and not str(detail)[:1].isalnum() else "")
+    if not m:
+        return "Telecoms pitch"
+    name = m.rstrip(" ·").strip()
+    return name.split(" ", 1)[1].strip() if " " in name and not name[:1].isalnum() else name
+
+
 def survey_links(logs: Dict[str, Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Every survey sent (from Prospect Engine / Lead Revival logs) and every survey completed (survey app),
     matched up: by Zoho lead id first, then by email address. Each completed survey is credited to the app
@@ -431,11 +456,7 @@ def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
                      "How": how_sent(r), "Zoho": link})
 
     # Lead Revival: keyed by the Zoho lead id (pitches, plus the 📹 CCTV security notice campaign)
-    _lr_mark = {"lr_sent": "", "lr_cctv": "📹 CCTV notice · ", "lr_bb": "🌐 Broadband offer · ",
-                "lr_combo": "🛡 CCTV + broadband · ", "lr_nursery": "🧸 Nursery CCTV · ", "lr_it": "💻 IT support · ",
-                **{f"lr_crm_{k}": f"{e} Call Scope × {n} · " for k, n, e in CALLSCOPE_CRMS}}
-    for _k, _m in (logs.get("_lr_custom_marks") or {}).items():  # Campaigns made on Lead Revival's News radar
-        _lr_mark[_k] = _m
+    _lr_mark = lr_marks(logs)
     for key, r in [(k_, dict(r_, _mark=_lr_mark[src_]) if isinstance(r_, dict) else r_)
                    for src_ in _lr_mark for k_, r_ in logs.get(src_, {}).items()]:
         if not isinstance(r, dict) or not is_email(r):
@@ -525,7 +546,8 @@ def build_events(logs: Dict[str, Dict[str, Any]]) -> pd.DataFrame:
 # ==========================================
 # Weekly summary (last 7 days): numbers, a one-page PDF and a copy-ready email text
 # ==========================================
-def week_stats(ev: pd.DataFrame, end: date, eng: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
+def week_stats(ev: pd.DataFrame, end: date, eng: Optional[pd.DataFrame] = None,
+               clean: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Highlights for the 7 days ending `end` (inclusive), compared with the 7 days before. No firm names.
     `eng` (opens/clicks/bounces from Zoho) adds engagement rates when that week has been checked."""
     start, prev_start = end - timedelta(days=6), end - timedelta(days=13)
@@ -576,7 +598,88 @@ def week_stats(ev: pd.DataFrame, end: date, eng: Optional[pd.DataFrame] = None) 
         "eng_detail": _week_eng_detail(eng, start, end),
         "survey": _week_survey(ev, d, start, end, prev_start, days),
         "xmas": _week_xmas(ev, cur),
+        **_week_campaigns(em_cur, em_prev, em_all, days, eng, start, end),
+        "clean": _week_clean(clean, start, end),
     }
+
+
+IT_COL = "#38D6F5"  # The IT support pitch in the PDF's charts (cyan, like the page accents)
+
+
+def _week_campaigns(em_cur: pd.DataFrame, em_prev: pd.DataFrame, em_all: pd.DataFrame, days: List[date],
+                    eng: Optional[pd.DataFrame], start: date, end: date) -> Dict[str, Any]:
+    """Per campaign (Lead Revival's campaigns, other apps as one line each), with the IT support pitch up front."""
+    def lab(df: pd.DataFrame) -> pd.Series:
+        if df.empty:
+            return pd.Series(dtype=str)
+        return df.apply(lambda r: campaign_label(r["App"], str(r.get("Detail") or "")), axis=1)
+
+    c_cur, c_prev, c_all = lab(em_cur), lab(em_prev), lab(em_all)
+    wk_eng = None
+    if eng is not None and not eng.empty and "Campaign" in eng:
+        _d = eng["Sent"].apply(lambda x: x.date())
+        wk_eng = eng[(_d >= start) & (_d <= end)]
+    names = list(dict.fromkeys(list(c_cur.value_counts().index) + list(c_all.value_counts().index)))
+    rows = []
+    for nm in names:
+        wk = int((c_cur == nm).sum()) if len(c_cur) else 0
+        if not wk:
+            continue
+        r = eng_rates(wk_eng[wk_eng["Campaign"] == nm]) if wk_eng is not None else None
+        rows.append({"name": nm, "week": wk, "prev": int((c_prev == nm).sum()) if len(c_prev) else 0,
+                     "all": int((c_all == nm).sum()) if len(c_all) else 0,
+                     "eng": r if r and r["sent"] else None})
+    rows.sort(key=lambda r: (r["name"] != IT_CAMPAIGN, -r["week"]))
+    it_all = int((c_all == IT_CAMPAIGN).sum()) if len(c_all) else 0
+    it_eng, it_hot = None, 0
+    if wk_eng is not None:
+        it_rows = wk_eng[wk_eng["Campaign"] == IT_CAMPAIGN]
+        it_eng = eng_rates(it_rows) if len(it_rows) else None
+        seen = it_rows["Last seen"].apply(lambda x: x.date() if x is not None and not pd.isna(x) else None)
+        it_hot = int(it_rows[seen.apply(lambda x: bool(x) and start <= x <= end) & ~it_rows["Bounced"]]["Record"].nunique())
+    cur_days = em_cur["Day"] if "Day" in em_cur else pd.Series(dtype=object)
+    series = [(IT_CAMPAIGN, IT_COL)] + [(a if a != "Lead Revival" else "Other Lead Revival", APPS[a]) for a in APPS]
+    daily2 = {}
+    for day in days:
+        on = cur_days == day
+        dd = {IT_CAMPAIGN: int((on & (c_cur == IT_CAMPAIGN)).sum()) if len(c_cur) else 0}
+        for a in APPS:
+            n = int((on & (em_cur["App"] == a)).sum()) if len(em_cur) else 0
+            if a == "Lead Revival":
+                n -= dd[IT_CAMPAIGN]
+            dd[a if a != "Lead Revival" else "Other Lead Revival"] = n
+        daily2[day] = dd
+    return {"camp_rows": rows, "series": series, "daily2": daily2,
+            "it": {"week": int((c_cur == IT_CAMPAIGN).sum()) if len(c_cur) else 0,
+                   "prev": int((c_prev == IT_CAMPAIGN).sum()) if len(c_prev) else 0,
+                   "all": it_all, "eng": it_eng, "hot": it_hot}}
+
+
+def _week_clean(clean: Optional[Dict[str, Any]], start: date, end: date) -> Optional[Dict[str, Any]]:
+    """The Clean-up page's work: opt-outs honoured, emails updated, dead addresses stopped (one per lead and action)."""
+    if not clean:
+        return None
+    seen_w, seen_a = set(), set()
+    out = {"optout": 0, "updated": 0, "stopped": 0, "optout_all": 0, "updated_all": 0, "stopped_all": 0}
+    for h in (clean.get("handled") or {}).values():
+        if not isinstance(h, dict):
+            continue
+        act = h.get("action")
+        bucket = {"Do not contact": "optout", "Update email": "updated", "Do not email": "stopped"}.get(act)
+        if not bucket:
+            continue
+        k = (h.get("record"), act)
+        when = parse_when(h.get("at"))
+        if k not in seen_a:
+            seen_a.add(k)
+            out[bucket + "_all"] += 1
+        if when and start <= when.date() <= end and k not in seen_w:
+            seen_w.add(k)
+            out[bucket] += 1
+    out["total"] = out["optout"] + out["updated"] + out["stopped"]
+    out["total_all"] = out["optout_all"] + out["updated_all"] + out["stopped_all"]
+    out["pending"] = st.session_state.get("clean_pending")
+    return out
 
 
 def _week_xmas(ev: pd.DataFrame, cur: pd.DataFrame) -> Optional[Dict[str, int]]:
@@ -677,7 +780,18 @@ def _rng(ws: Dict[str, Any]) -> str:
 def weekly_text(ws: Dict[str, Any]) -> str:
     lines = [f"Sales automation: weekly summary ({_rng(ws)})", ""]
     lines.append(f"- {ws['emails']:,} emails sent across the suite ({_change(ws['emails'], ws['emails_prev'])})")
-    lines.append(f"- {ws['leads']:,} new leads added to Zoho by Prospect Engine ({_change(ws['leads'], ws['leads_prev'])})")
+    it = ws.get("it") or {}
+    if it.get("week"):
+        ie = it.get("eng")
+        lines.append(f"- IT support pitch: {it['week']:,} businesses emailed ({it['all']:,} in total)"
+                     + (f"; {pct(ie['open_rate'])} opened, {pct(ie['click_rate'])} clicked, {it['hot']:,} hot leads to call"
+                        if ie and ie["sent"] else ""))
+    cl = ws.get("clean")
+    if cl and cl["total"]:
+        lines.append(f"- Data clean-up: {cl['optout']:,} opt-outs honoured, {cl['updated']:,} email addresses updated"
+                     f" from replies, {cl['stopped']:,} dead addresses stopped (all made in Zoho)")
+    if ws["leads"]:
+        lines.append(f"- {ws['leads']:,} new leads added to Zoho by Prospect Engine ({_change(ws['leads'], ws['leads_prev'])})")
     if ws["emails"]:
         lines.append(f"- {round(ws['via_zoho'] / ws['emails'] * 100)}% sent straight from Zoho, so every one is logged on the record")
     if ws["busiest"]:
@@ -698,8 +812,10 @@ def weekly_text(ws: Dict[str, Any]) -> str:
                   f"- {xm['replied']:,} customers replied this week ({xm['replied_all']:,} in total)",
                   f"- {xm['setup']:,} set up on the phone system this week ({xm['setup_all']:,} in total);"
                   f" {xm['todo']:,} still to set up"]
+    if ws.get("camp_rows"):
+        lines += ["", "Campaigns this week: " + ", ".join(f"{r['name']} ({r['week']:,})" for r in ws["camp_rows"])]
     sv = ws.get("survey")
-    if sv:
+    if sv and (sv["sent"] or sv["done"]):
         lines += ["", "Quote surveys:"]
         lines.append(f"- {sv['sent']:,} survey emails sent this week ({_change(sv['sent'], sv['sent_prev'])})")
         lines.append(f"- {sv['done']:,} surveys completed by customers this week ({_change(sv['done'], sv['done_prev'])})")
@@ -1657,9 +1773,13 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         font("", 6.8, FAINT)
         text(L, H - 11, f"Generated from Lead Overview on {datetime.now(UK).strftime('%d %b %Y, %H:%M')}."
                         " Totals and rates only; no individual companies are named.")
-        text(W - L - 20, H - 11, f"Page {page} of {1 + bool(ws.get('eng_detail')) + bool(ws.get('survey'))}", 20, 5, "R")
+        text(W - L - 20, H - 11, f"Page {page} of {total_pages}", 20, 5, "R")
 
     apps_order = list(APPS)
+    _sv = ws.get("survey")
+    survey_page = bool(_sv and (_sv["sent"] or _sv["done"]))  # Surveys get their own page only in a week they happened
+    total_pages = 2 + bool(ws.get("eng_detail")) + survey_page
+    it, cl = ws.get("it") or {"week": 0, "prev": 0, "all": 0, "eng": None, "hot": 0}, ws.get("clean")
 
     # ================= PAGE 1: activity =================
     page_bg()
@@ -1677,8 +1797,8 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
     text(L, 29.5, _rng(ws).replace(" - ", " – ") + "   ·   Prospect Engine, Lead Revival, Customer Growth & MY PA")
 
     # Stepper pill (top right), like the page header
-    pills = [(f"{ws['emails']:,}", "Emails", True), (f"{ws['leads']:,}", "New leads", False),
-             (f"{ws['trials']:,}", "Trials", False)]
+    pills = [(f"{ws['emails']:,}", "Emails", True), (f"{it['week']:,}", "IT pitches", False),
+             (f"{(cl or {}).get('total', 0):,}", "Cleaned up", False)]
     font("B", 7.2)
     widths = []
     for v, lab, _a in pills:
@@ -1712,14 +1832,14 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
     tw2 = (CW - 5) / 2
     for i, (title, now_v, prev_v, all_v) in enumerate([
             ("Emails sent", ws["emails"], ws["emails_prev"], ws["emails_all"]),
-            ("New leads added to Zoho", ws["leads"], ws["leads_prev"], ws["leads_all"])]):
+            ("IT support pitches sent", it["week"], it["prev"], it["all"])]):
         x = L + i * (tw2 + 5)
-        grad_box(x, y, tw2, 34, (30, 36, 72), (17, 34, 50), r=3.6)
-        pdf.set_draw_color(58, 64, 120)
+        grad_box(x, y, tw2, 34, (30, 36, 72) if i == 0 else (14, 46, 64), (17, 34, 50), r=3.6)
+        pdf.set_draw_color(*((58, 64, 120) if i == 0 else (40, 120, 150)))
         pdf.set_line_width(0.3)
         pdf.rect(x, y, tw2, 34, "D", round_corners=True, corner_radius=3.6)
-        font("B", 6.4, (185, 189, 255), 0.7)
-        text(x + 6, y + 4.5, "ALL APPS")
+        font("B", 6.4, (185, 189, 255) if i == 0 else ACC2, 0.7)
+        text(x + 6, y + 4.5, "ALL APPS" if i == 0 else "LEAD REVIVAL · IT SUPPORT")
         font("B", 10, TEXT)
         text(x + 6, y + 8.6, title)
         s, good = change_txt(now_v, prev_v)
@@ -1728,7 +1848,7 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         cx = x + 6
         for v, lab, main in [(f"{now_v:,}", "THIS WEEK", True), (f"{prev_v:,}", "LAST WEEK", False),
                              (f"{all_v:,}", "ALL TIME", False)]:
-            font("X", 19 if main else 13, (170, 176, 255) if main else TEXT, -0.3)
+            font("X", 19 if main else 13, ((170, 176, 255) if i == 0 else ACC2) if main else TEXT, -0.3)
             vw = tw(v)
             text(cx, y + (16 if main else 18.6), v, vw + 2, 8, "L")
             font("B", 5.6, MUTED, 0.5)
@@ -1763,17 +1883,21 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
 
     # Card 01: emails per day (stacked, rounded tops, surface gaps), like the dashboard chart
     card(y, 92)
-    y0 = section("01", "Emails per day", "This week, by app. The number above each bar is the day's total.", y + 6)
+    y0 = section("01", "Emails per day", "This week, with the IT support pitch picked out. The number above each bar is"
+                 " the day's total.", y + 6)
+    series = ws.get("series") or [(a, APPS[a]) for a in APPS]
+    daily2 = ws.get("daily2") or ws["daily"]
+    shown = [(nm, col) for nm, col in series if any(daily2[d].get(nm) for d in daily2)] or series[:1]
     lx = L + CW - 6
-    for app in reversed(apps_order):  # Legend, top right
+    for nm, col in reversed(shown):  # Legend, top right: only what went out this week
         font("", 7.2, TEXT)
-        wl = tw(app)
+        wl = tw(nm)
         lx -= wl
-        text(lx, y + 7, app)
-        box(lx - 4, y + 8.3, 2.6, 2.6, _rgb(APPS[app]), r=0.7)
+        text(lx, y + 7, nm)
+        box(lx - 4, y + 8.3, 2.6, 2.6, _rgb(col), r=0.7)
         lx -= 9
-    days = list(ws["daily"])
-    top = max([sum(ws["daily"][d].values()) for d in days] + [1])
+    days = list(daily2)
+    top = max([sum(daily2[d].values()) for d in days] + [1])
     step = max(1, int(round(top / 4 + 0.49)))
     nice_top = step * 4
     ch_x, ch_w, ch_top, ch_h = L + 16, CW - 24, y0 + 4, 52
@@ -1790,15 +1914,15 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
     for i, d in enumerate(days):
         x = ch_x + i * slot + (slot - bw) / 2
         yy = base
-        segs = [(app, ws["daily"][d][app]) for app in apps_order if ws["daily"][d][app]]
-        for j, (app, n) in enumerate(segs):
+        segs = [(nm, daily2[d].get(nm, 0), col) for nm, col in series if daily2[d].get(nm)]
+        for j, (app, n, scol) in enumerate(segs):
             hh = ch_h * n / nice_top
             last = j == len(segs) - 1
             inner = max(hh - (0.5 if not last else 0), 0.4)  # 0.5mm surface gap between segments
-            box(x, yy - hh + (0 if last else 0.5), bw, inner, _rgb(APPS[app]), r=1.3 if last else 0,
+            box(x, yy - hh + (0 if last else 0.5), bw, inner, _rgb(scol), r=1.3 if last else 0,
                 corners=("TOP_LEFT", "TOP_RIGHT"))
             yy -= hh
-        total = sum(n for _, n in segs)
+        total = sum(n for _, n, _c in segs)
         if total:
             font("B", 7.4, TEXT)
             text(x - 4, yy - 5, f"{total:,}", bw + 8, 4, "C")
@@ -1812,6 +1936,19 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
 
     # Card 03 (page 1): highlights
     bullets = []
+    if it["week"]:
+        _ie = it.get("eng")
+        bullets.append(f"IT support pitch: {it['week']:,} businesses emailed this week ({it['all']:,} in total)"
+                       + (f"; {pct(_ie['open_rate'])} opened, {pct(_ie['click_rate'])} clicked and {it['hot']:,} hot"
+                          " leads to call." if _ie and _ie["sent"] else "."))
+    if cl and cl["total"]:
+        bullets.append(f"Data clean-up: {cl['optout']:,} opt-outs honoured, {cl['updated']:,} email addresses updated from"
+                       f" replies and {cl['stopped']:,} dead addresses stopped, all in Zoho automatically after a quick"
+                       " check.")
+    if ws.get("eng"):
+        bullets.append(eng_sentence(ws["eng"]))
+    if ws["leads"]:
+        bullets.append(f"{ws['leads']:,} new leads added to Zoho by Prospect Engine.")
     if ws["emails"]:
         bullets.append(f"{round(ws['via_zoho'] / ws['emails'] * 100)}% of emails were sent straight from Zoho, so each one"
                        " is logged on the record.")
@@ -1833,14 +1970,12 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
             bullets.append(f"{ws['trials'] - _xo:,} businesses offered a free 1-week MY PA Connect trial.")
         if _xo:
             bullets.append(f"{_xo:,} businesses sent the MY PA Christmas offer (3-month trial at a discounted rate).")
-    if ws.get("eng"):
-        bullets.append(eng_sentence(ws["eng"]))
     if ws.get("xmas"):
         xm = ws["xmas"]
         bullets.append(f"Christmas hours: {xm['sent']:,} emails sent, {xm['replied']:,} replies and {xm['setup']:,} set up"
                        f" this week; {xm['todo']:,} still to set up.")
-    if ws.get("survey") and (ws["survey"]["sent"] or ws["survey"]["done"]):
-        bullets.append(f"{ws['survey']['sent']:,} quote surveys sent and {ws['survey']['done']:,} completed by customers"
+    if survey_page:
+        bullets.append(f"{_sv['sent']:,} quote surveys sent and {_sv['done']:,} completed by customers"
                        " (details on the Quote surveys page).")
     if not bullets:
         bullets.append("A quiet week: no emails went out.")
@@ -1857,7 +1992,121 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         yb = pdf.get_y() + 2.2
     footer(1)
 
-    # ================= PAGE 2: engagement =================
+
+    # ================= PAGE 2: IT support, campaigns and data clean-up =================
+    page_bg()
+    logo(L, 13, 9)
+    font("B", 6.8, ACC2, 0.9)
+    text(L + 12, 12.4, "CAMPAIGNS · IT SUPPORT · DATA CLEAN-UP")
+    font("X", 15, TEXT, -0.2)
+    text(L + 12, 17.6, "What went out, and keeping the lists clean")
+    font("", 8, MUTED)
+    text(L, 27, f"{_rng(ws).replace(' - ', ' – ')}. Engagement is from Zoho's email tracking; clean-up is what was fixed in Zoho.")
+    pdf.set_draw_color(*BORDER)
+    pdf.line(L, 34, W - L, 34)
+    y = 39
+    ie = it.get("eng") or {}
+    s_it, g_it = change_txt(it["week"], it["prev"])
+    tiles = [
+        (f"{it['week']:,}", "IT support pitches sent", (s_it, g_it), IT_COL),
+        (pct(ie.get("open_rate")) if ie else "–", f"Opened · {ie.get('opened', 0):,} businesses" if ie else "Opened",
+         ("", None), OPEN_COL),
+        (pct(ie.get("click_rate")) if ie else "–", f"Clicked · {ie.get('clicked', 0):,} businesses" if ie else "Clicked",
+         ("", None), CLICK_COL),
+        (f"{it.get('hot', 0):,}", "Hot IT leads to call", ("Opened or clicked", None), None),
+    ]
+    tw4 = (CW - 3 * 4) / 4
+    for i, (big, lab, (chg, good), col) in enumerate(tiles):
+        x = L + i * (tw4 + 4)
+        box(x, y, tw4, 27, SURF, r=3.2, stroke=BORDER)
+        if col:
+            box(x, y, tw4, 1.6, _rgb(col), r=0.8, corners=("TOP_LEFT", "TOP_RIGHT"))
+        font("X", 19, TEXT, -0.4)
+        text(x + 5, y + 4.5, big)
+        font("", 7, MUTED)
+        text(x + 5, y + 14, lab)
+        if chg:
+            chip(x + 5, y + 19.5, chg, good)
+    y += 33
+
+    # Card 01: campaigns this week
+    rows_c = ws.get("camp_rows") or []
+    ch_c = 24 + 7.4 * max(len(rows_c), 1)
+    card(y, ch_c)
+    y1 = section("01", "Campaigns this week", "Every campaign that went out, with Zoho's opens, clicks and bounces.", y + 6)
+    cols_c = [("SENT", 18), ("ALL TIME", 20), ("OPENED", 18), ("CLICKED", 18), ("BOUNCED", 18)]
+    hx = W - L - 6 - sum(c[1] for c in cols_c)
+    font("B", 6, MUTED, 0.4)
+    cx = hx
+    for nm, cwid in cols_c:
+        text(cx, y1 - 1, nm, cwid, 4, "R")
+        cx += cwid
+    ry = y1 + 4.5
+    for r in rows_c:
+        pdf.set_draw_color(*BORDER)
+        pdf.set_line_width(0.2)
+        pdf.line(L + 6, ry - 1, W - L - 6, ry - 1)
+        is_it = r["name"] == IT_CAMPAIGN
+        col = _rgb(IT_COL) if is_it else _rgb(APPS.get(r["name"], APPS["Lead Revival"]))
+        box(L + 7, ry + 1.2, 2.4, 2.4, col, r=0.6)
+        font("B", 8, ACC2 if is_it else TEXT)
+        text(L + 11.5, ry, r["name"] + ("  ·  Lead Revival" if r["name"] not in APPS else ""))
+        e_ = r.get("eng")
+        vals = [f"{r['week']:,}", f"{r['all']:,}", pct(e_["open_rate"]) if e_ else "–",
+                pct(e_["click_rate"]) if e_ else "–", f"{e_['bounced']:,}" if e_ else "–"]
+        cx = hx
+        for (nm, cwid), v in zip(cols_c, vals):
+            font("B" if nm == "SENT" else "", 8, TEXT)
+            text(cx, ry, v, cwid, 5, "R")
+            cx += cwid
+        ry += 7.4
+    if not rows_c:
+        font("", 7.8, MUTED)
+        text(L + 7, ry, "No campaign emails this week.")
+    y += ch_c + 6
+
+    # Card 02: data clean-up
+    card(y, 80)
+    y2 = section("02", "Data clean-up", "Replies and bounces read from Zoho; each fix approved once, then made in Zoho for"
+                 " every app.", y + 6)
+    cdata = cl or {"optout": 0, "updated": 0, "stopped": 0, "optout_all": 0, "updated_all": 0, "stopped_all": 0,
+                   "total_all": 0, "pending": None}
+    ctiles = [
+        (cdata["optout"], "Opt-outs honoured", f"{cdata['optout_all']:,} all time", BAD),
+        (cdata["updated"], "Email addresses updated", f"{cdata['updated_all']:,} all time", GOOD),
+        (cdata["stopped"], "Dead addresses stopped", f"{cdata['stopped_all']:,} all time", (250, 180, 80)),
+        (cdata["pending"] if cdata.get("pending") is not None else "–", "Waiting to review",
+         "On the dashboard's Clean-up", ACC),
+    ]
+    tw4c = (CW - 12 - 3 * 4) / 4
+    for i, (big, lab, sub, col) in enumerate(ctiles):
+        x = L + 6 + i * (tw4c + 4)
+        box(x, y2, tw4c, 26, SURF, r=3.2, stroke=BORDER)
+        box(x, y2, tw4c, 1.6, col, r=0.8, corners=("TOP_LEFT", "TOP_RIGHT"))
+        font("X", 18, TEXT, -0.4)
+        text(x + 4.5, y2 + 4, f"{big:,}" if isinstance(big, int) else str(big))
+        font("B", 7.2, TEXT)
+        text(x + 4.5, y2 + 13.2, lab)
+        font("", 6.6, MUTED)
+        text(x + 4.5, y2 + 18.6, sub)
+    yy = y2 + 32
+    how = [
+        "Opt-outs (\"please remove us\", \"no thanks\") are opted out of email and tagged Not Interested - DNC, so no app"
+        " contacts them again.",
+        "When someone has left, their reply's new address goes onto the lead; dead and bounced addresses are opted out of"
+        " email but can still be called.",
+        "Out-of-office and helpdesk auto-replies are set aside automatically, and existing customers are left out of"
+        " every send.",
+    ]
+    for b in how:
+        grad_box(L + 8, yy + 1.6, 1.8, 1.8, ACC, ACC2, r=0.9)
+        font("", 7.8, TEXT)
+        pdf.set_xy(L + 13, yy)
+        pdf.multi_cell(CW - 22, 4.2, T(b), align="L")
+        yy = pdf.get_y() + 1.6
+    footer(2)
+
+    # ================= PAGE 3: engagement =================
     ed = ws.get("eng_detail")
     if ed:
         page_bg()
@@ -2007,11 +2256,11 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         pdf.multi_cell(CW, 3.8, T("Opens are a guide, not exact: some email apps load images automatically and others block"
                                   " them. Only emails sent with Send via Zoho are tracked. Figures come from the last"
                                   " Zoho check on the dashboard."), align="L")
-        footer(2)
+        footer(3)
 
-    # ================= LAST PAGE: quote surveys =================
+    # ================= LAST PAGE: quote surveys (only in a week they happened) =================
     sv = ws.get("survey")
-    if sv:
+    if survey_page:
         SENT_C, DONE_C = ACC2, GOOD
         page_bg()
         logo(L, 13, 9)
@@ -2112,7 +2361,7 @@ def weekly_pdf(ws: Dict[str, Any]) -> bytes:
         pdf.multi_cell(CW, 3.8, T("A survey counts as completed when the customer submits the form. Each form is matched to the"
                                   " survey email that went to that lead (by Zoho lead, then email address). Forms that came"
                                   " via a forwarded or direct link show as Quote survey."), align="L")
-        footer(2 + bool(ed))
+        footer(3 + bool(ed))
 
     out = pdf.output()
     return bytes(out) if not isinstance(out, str) else out.encode("latin-1", "replace")
@@ -2250,14 +2499,15 @@ def engagement_sends(logs: Dict[str, Dict[str, Any]], since: datetime) -> List[D
     """Every email sent FROM ZOHO (so it's tracked) since `since`, with the Zoho record it was sent on."""
     out: List[Dict[str, Any]] = []
 
-    def add(app: str, module: str, rid: Any, r: Dict[str, Any], firm: str) -> None:
+    def add(app: str, module: str, rid: Any, r: Dict[str, Any], firm: str, campaign: str = "") -> None:
         when = parse_when(r.get("sent_at"))
         rid = str(rid or "").strip()
         if not when or when < since or not rid.isdigit():
             return
         out.append({"app": app, "module": module, "id": rid, "sent": when, "firm": firm, "contact": r.get("contact") or "",
                     "to": str(r.get("to") or "").strip().lower(), "subject": r.get("subject") or "",
-                    "brand": r.get("brand") or "", "from": str(r.get("from_address") or "").lower()})
+                    "brand": r.get("brand") or "", "from": str(r.get("from_address") or "").lower(),
+                    "campaign": campaign or app})
 
     zl = logs.get("pe_zoho", {})
     for cn, r in logs.get("pe_sent", {}).items():
@@ -2265,11 +2515,11 @@ def engagement_sends(logs: Dict[str, Dict[str, Any]], since: datetime) -> List[D
             z = zl.get(cn) or {}
             if z.get("status") != "customer":
                 add("Prospect Engine", "Leads", z.get("id"), r, r.get("company_name") or cn)
-    for key, r in [kr for src_ in ("lr_sent", "lr_cctv", "lr_bb", "lr_combo", "lr_nursery", "lr_it", *[f"lr_crm_{k}" for k, _n, _e in CALLSCOPE_CRMS],
-                                *(logs.get("_lr_custom_marks") or {}))
-                   for kr in logs.get(src_, {}).items()]:
-        if isinstance(r, dict) and r.get("via") == "zoho":
-            add("Lead Revival", "Leads", key, r, r.get("company_name") or key)
+    for src_, mark in lr_marks(logs).items():
+        for key, r in logs.get(src_, {}).items():
+            if isinstance(r, dict) and r.get("via") == "zoho":
+                add("Lead Revival", "Leads", key, r, r.get("company_name") or key,
+                    campaign_label("Lead Revival", mark=mark))
     for key, r in [kr for src_ in ("mp_sent", "mp_xmas") for kr in logs.get(src_, {}).items()]:
         if isinstance(r, dict) and r.get("via") == "zoho":
             add("MY PA", "Leads", key, r, r.get("company_name") or key)
@@ -2469,10 +2719,11 @@ def build_engagement(sends: List[Dict[str, Any]], emails: Dict[Tuple[str, str], 
         e = match_email(s, emails[k])
         sig = email_signals(e)
         seen = [t for t in (sig["Last open"], sig["Last click"]) if t]
-        rows.append({"Sent": s["sent"], "App": s["app"], "Brand": brand_of(s, e), "Firm": s["firm"], "Contact": s["contact"],
+        rows.append({"Sent": s["sent"], "App": s["app"], "Campaign": s.get("campaign") or s["app"],
+                     "Brand": brand_of(s, e), "Firm": s["firm"], "Contact": s["contact"],
                      "Email": s["to"], "Subject": s["subject"], "Found": e is not None, "Last seen": max(seen) if seen else None,
                      "Zoho": zoho_url(s["module"], s["id"]), "Record": f"{s['module']}/{s['id']}", **sig})
-    cols = ["Sent", "App", "Brand", "Firm", "Contact", "Email", "Subject", "Found", "Opened", "Opens", "First open",
+    cols = ["Sent", "App", "Campaign", "Brand", "Firm", "Contact", "Email", "Subject", "Found", "Opened", "Opens", "First open",
             "Last open", "Clicked", "Clicks", "Last click", "Bounced", "Bounced at", "Reason", "Last seen", "Zoho", "Record"]
     return pd.DataFrame(rows, columns=cols)
 
@@ -3381,6 +3632,7 @@ if zoho_configured() and "eng_df" in globals():
             (st.warning if _cm[0] == "warning" else st.success)(_cm[1])
         items = group_by_lead(items)
         counts = {k: sum(1 for i in items if i["kind"] == k) for k in KIND_ICON}
+        st.session_state["clean_pending"] = sum(counts[k] for k in ("Bounced", "Opt-out", "New email", "Left / not monitored"))
         render_html('<div class="lo-week">' + "".join(
             f'<div class="c"><div class="v">{counts[k]:,}</div><div class="l">{KIND_ICON[k]} {k}</div></div>'
             for k in ("Bounced", "Opt-out", "New email", "Left / not monitored")) + "</div>")
@@ -3462,7 +3714,11 @@ with st.container(key="card-week"):
     _wc, _ = st.columns([1, 3])
     wk_end = _wc.date_input("Week ending", value=today, max_value=today, format="DD/MM/YYYY", key="wk_end",
                            help="Defaults to today, covering the last 7 days. Pick an earlier date for a past week.")
-    ws = week_stats(events, wk_end, eng_df)
+    try:
+        _clean_for_week = load_clean_store() if zoho_configured() else None
+    except Exception:
+        _clean_for_week = None
+    ws = week_stats(events, wk_end, eng_df, _clean_for_week)
 
     def _delta(now_v: int, before: int) -> str:
         txt = _change(now_v, before)
